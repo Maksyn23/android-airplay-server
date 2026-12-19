@@ -123,7 +123,7 @@
          int id  =  get_playlist_by_uuid(raop, remove_uuid);
          if (id == raop->current_video) {
              raop->current_video = -1;
-@@ -658,6 +656,13 @@
+@@ -658,6 +656,15 @@
              logger_log(raop->logger, LOGGER_DEBUG, "begin FCUP Response data:\n%s\nend FCUP Response data", playlist);
          }
  
@@ -131,7 +131,9 @@
 +            /* late response for a previous video: the current one is a direct url */
 +            free(playlist);
 +            plist_mem_free(fcup_response_url);
-+            goto post_action_error;
++            plist_mem_free(type);
++            plist_free(req_root_node);
++            return;
 +        }
 +
          char *ptr = strstr(fcup_response_url, "/master.m3u8");
@@ -299,7 +301,7 @@
  	http_response_destroy(request);
 -        /* shut down connection? */
 +        /* the stream is out of sync after a partial request: httpd removes the closed connection */
-+        if (socket_fd >= 0) {
++        if (socket_fd >= 0 && !(send_len == 0 && (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)))) {
 +            shutdown(socket_fd, SHUT_RDWR);
 +        }
          return -1;

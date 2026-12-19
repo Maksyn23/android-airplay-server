@@ -219,7 +219,7 @@ static bool _lost_audio(const line_t *variant, const line_t *lines, size_t count
 static void _drop_variants(line_t *lines, size_t count, bool (*drop_variant)(const line_t *, const line_t *, size_t)) {
     size_t kept = 0;
     for (size_t i = 0; i < count; i++) {
-        if (lines[i].variant && !drop_variant(&lines[i], lines, count)) kept++;
+        if (lines[i].variant && !lines[i].drop && !drop_variant(&lines[i], lines, count)) kept++;
     }
     if (!kept) return;
     bool drop = false;
@@ -249,7 +249,7 @@ static void _filter_variants(line_t *lines, size_t count) {
     _drop_variants(lines, count, _lost_audio);
     int total[3] = {0};
     for (size_t i = 0; i < count; i++) {
-        if (lines[i].variant) total[lines[i].kind]++;
+        if (lines[i].variant && !lines[i].drop) total[lines[i].kind]++;
     }
     if (!total[DUB]) return;
     LOG("hls variants: %d original, %d untagged, %d dubbed", total[ORIGINAL], total[UNTAGGED], total[DUB]);

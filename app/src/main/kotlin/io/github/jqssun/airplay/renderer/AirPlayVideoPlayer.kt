@@ -79,7 +79,7 @@ class AirPlayVideoPlayer(private val context: Context) {
         override fun onVideoInputFormatChanged(
             eventTime: AnalyticsListener.EventTime, format: Format, evaluation: DecoderReuseEvaluation?,
         ) {
-            Log.i(TAG, "video ${format.width}x${format.height}@${format.frameRate} ${format.codecs} ${format.bitrate / 1000} kbit/s")
+            Log.i(TAG, "video ${format.width}x${format.height}@${format.frameRate} ${format.codecs} ${format.bitrate} bit/s")
         }
     }
 
