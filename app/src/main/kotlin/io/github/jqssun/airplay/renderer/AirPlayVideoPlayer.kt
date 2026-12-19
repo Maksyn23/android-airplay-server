@@ -8,11 +8,20 @@ import android.view.Surface
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import java.util.concurrent.atomic.AtomicInteger
 
 // rate is 0 while buffering; speed is the configured rate regardless of pause state
 // native reads the effective rate, overlay reads playWhenReady + speed + skipSilence
@@ -39,6 +48,18 @@ class AirPlayVideoPlayer(private val context: Context) {
     var onVideoSize: ((width: Int, height: Int, aspect: Float) -> Unit)? = null
     var onTitle: ((String?) -> Unit)? = null
     var onEnded: (() -> Unit)? = null
+    var onError: ((String) -> Unit)? = null
+
+    // bumped by the caller of play(): a late end of the previous video must not stop the new one
+    private val generation = AtomicInteger()
+
+    private var recoveries = 0
+    private var recovering = false
+    private val _recover = Runnable {
+        recovering = false
+        // resumes from the position of the failure
+        player?.prepare()
+    }
 
     private val _reportTick = object : Runnable {
         override fun run() {
@@ -47,13 +68,32 @@ class AirPlayVideoPlayer(private val context: Context) {
         }
     }
 
-    private val _listener = object : Player.Listener {
-        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+    private var _listener: Player.Listener? = null
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun _listener(gen: Int) = object : Player.Listener {
+        private fun ended() {
+            if (gen == generation.get()) onEnded?.invoke()
+        }
+        override fun onPlayerError(error: PlaybackException) {
             Log.w(TAG, "playback error", error)
-            onEnded?.invoke()
+            if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                player?.run { seekToDefaultPosition(); prepare() }
+                return
+            }
+            if (_isTransient(error) && recoveries < MAX_RECOVERIES) {
+                recoveries++
+                recovering = true
+                onError?.invoke("${error.errorCodeName}, retry $recoveries/$MAX_RECOVERIES")
+                mainHandler.postDelayed(_recover, RECOVERY_DELAY_MS)
+                return
+            }
+            onError?.invoke(error.errorCodeName)
+            ended()
         }
         override fun onPlaybackStateChanged(state: Int) {
-            if (state == Player.STATE_ENDED) onEnded?.invoke()
+            if (state == Player.STATE_READY) recoveries = 0
+            if (state == Player.STATE_ENDED) ended()
         }
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
             // duration is usually established here (esp. hls): report so the held /play releases
@@ -69,16 +109,34 @@ class AirPlayVideoPlayer(private val context: Context) {
         }
     }
 
-    fun play(location: String, startPositionSeconds: Float) = mainHandler.post {
+    @androidx.annotation.OptIn(UnstableApi::class)
+    fun play(location: String, startPositionSeconds: Float) {
+        val gen = generation.incrementAndGet()
+        mainHandler.post { _play(location, startPositionSeconds, gen) }
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun _play(location: String, startPositionSeconds: Float, gen: Int) {
         // recycling must not report the stopped sentinel: senders poll right after /play
         _stopInternal(reportStopped = false)
-        val p = ExoPlayer.Builder(context).build().also {
-            it.addListener(_listener)
+        val retries = DefaultLoadErrorHandlingPolicy(LOAD_RETRIES)
+        val sources = DefaultMediaSourceFactory(context).setLoadErrorHandlingPolicy(retries)
+        val p = ExoPlayer.Builder(context, sources).build().also {
+            _listener = _listener(gen).also(it::addListener)
             pendingSurface?.let { s -> it.setVideoSurface(s) }
             it.volume = clientGain
         }
         player = p
-        p.setMediaItem(MediaItem.fromUri(location), (startPositionSeconds * 1000).toLong())
+        val item = MediaItem.fromUri(location)
+        val startMs = (startPositionSeconds * 1000).toLong()
+        if (Util.inferContentType(item.localConfiguration!!.uri) == C.CONTENT_TYPE_HLS) {
+            val hls = HlsMediaSource.Factory(DefaultDataSource.Factory(context))
+                .setPlaylistParserFactory(OriginalAudioHlsParserFactory())
+                .setLoadErrorHandlingPolicy(retries)
+            p.setMediaSource(hls.createMediaSource(item), startMs)
+        } else {
+            p.setMediaItem(item, startMs)
+        }
         p.playWhenReady = true
         p.prepare()
         onPlaybackInfo?.invoke(PlaybackSnapshot(startPositionSeconds, 0f, 0f, false, true))
@@ -151,8 +209,11 @@ class AirPlayVideoPlayer(private val context: Context) {
 
     private fun _stopInternal(reportStopped: Boolean) {
         mainHandler.removeCallbacks(_reportTick)
+        mainHandler.removeCallbacks(_recover)
+        recoveries = 0
+        recovering = false
         player?.let {
-            it.removeListener(_listener)
+            _listener?.let(it::removeListener)
             it.release()
         }
         player = null
@@ -160,6 +221,17 @@ class AirPlayVideoPlayer(private val context: Context) {
         if (reportStopped) {
             onPlaybackInfo?.invoke(PlaybackSnapshot(0f, -1f, 0f, false, false))
         }
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun _isTransient(error: PlaybackException) = when (error.errorCode) {
+        PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> true
+        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+            (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                .let { it == 408 || it == 429 || it in 500..599 }
+        else -> false
     }
 
     private fun _reportPlaybackInfo() {
@@ -181,7 +253,7 @@ class AirPlayVideoPlayer(private val context: Context) {
                 playWhenReady = p.playWhenReady,
                 speed = p.playbackParameters.speed,
                 skipSilence = p.skipSilenceEnabled,
-                buffering = p.playbackState == Player.STATE_BUFFERING,
+                buffering = recovering || p.playbackState == Player.STATE_BUFFERING,
             )
         )
     }
@@ -189,5 +261,9 @@ class AirPlayVideoPlayer(private val context: Context) {
     companion object {
         private const val TAG = "AirPlayVideoPlayer"
         private const val REPORT_INTERVAL_MS = 250L
+        // a short network outage must not end the video: each load is retried, then the player
+        private const val LOAD_RETRIES = 6
+        private const val MAX_RECOVERIES = 5
+        private const val RECOVERY_DELAY_MS = 3_000L
     }
 }

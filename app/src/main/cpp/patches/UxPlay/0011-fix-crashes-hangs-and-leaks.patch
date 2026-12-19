@@ -1,0 +1,246 @@
+--- a/lib/airplay_video.c
++++ b/lib/airplay_video.c
+@@ -30,6 +30,8 @@
+ #include "hls_audio.h"
+ 
+ #define MEDIA_PLAYLIST_REFRESH_SECS 5
++/* a lost request or response must not block refreshes forever */
++#define MEDIA_PLAYLIST_FETCH_TIMEOUT_SECS 10
+ 
+ typedef enum playlist_type_e {
+     NONE,
+@@ -49,6 +51,7 @@
+     int media_sequence;
+     bool fetch_pending;
+     time_t last_fetched;
++    time_t fetch_started;
+ };
+ 
+ struct airplay_video_s {
+@@ -505,8 +508,10 @@
+                 stale = !item->endlist &&
+                         time(NULL) - item->last_fetched >= MEDIA_PLAYLIST_REFRESH_SECS;
+             }
+-            if (stale && !item->fetch_pending) {
++            if (stale && (!item->fetch_pending ||
++                          time(NULL) - item->fetch_started >= MEDIA_PLAYLIST_FETCH_TIMEOUT_SECS)) {
+                 item->fetch_pending = true;
++                item->fetch_started = time(NULL);
+                 *should_fetch = true;
+                 *remote_uri = item->uri;
+             }
+@@ -576,7 +581,7 @@
+         if (end == NULL) {
+             return 1;
+         }
+-        end += sizeof("m3u8");
++        end += strlen("m3u8");
+         count++;
+         ptr = strstr(end, url_prefix);
+     }
+@@ -595,8 +600,8 @@
+         if (end == NULL) {
+             return 0;
+         }
+-        end += sizeof("m3u8");
+-        size_t len = end - ptr - 1;
++        end += strlen("m3u8");
++        size_t len = end - ptr;
+ 	    uri  = (char *) calloc(len + 1, sizeof(char));
+         if (!uri) {
+             printf("Memory allocation failure (uri)\n");
+@@ -641,6 +646,9 @@
+     char *first = fcup_response_data;
+     char *new = new_master;
+     char *last = strstr(first, uri_prefix);
++    if (!last) {
++        memcpy(new, first, new_len);
++    }
+     counter  = 0;
+     while (last != NULL) {
+         counter++;
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -109,9 +109,8 @@
+     const char *url = http_request_get_url(request);
+     const char *data = strstr(url, "?");
+     float scrub_position = 0.0f;
+-    if (data) {
+-        data++;
+-        const char *position = strstr(data, "=") + 1;
++    if (data && (data = strchr(data, '='))) {
++        const char *position = data + 1;
+         char *end = NULL;
+         double value = strtod(position, &end);
+         if (end && end != position) {
+@@ -132,9 +131,8 @@
+     const char *url = http_request_get_url(request);
+     const char *data = strstr(url, "?");
+     float rate_value = 0.0f;
+-    if (data) {
+-        data++;
+-        const char *rate = strstr(data, "=") + 1;
++    if (data && (data = strchr(data, '='))) {
++        const char *rate = data + 1;
+         char *end = NULL;
+         float value = strtof(rate, &end);
+         if (end && end != rate) {
+@@ -205,6 +203,7 @@
+         if (!req_value_node || !PLIST_IS_ARRAY(req_value_node)) {	  
+             logger_log(raop->logger, LOGGER_INFO, "POST /setProperty?selectedMediaArray"
+                    " did not provide expected plist from client");
++            plist_free(req_root_node);
+             goto post_error;
+         }
+ 
+@@ -247,9 +246,6 @@
+             }
+             if (language_code && language_name) {
+                 break;
+-            } else {
+-                plist_free (req_value_array_node);
+-                continue;
+             }
+         }
+         plist_free (req_root_node);
+@@ -545,7 +541,9 @@
+         plist_t req_params_item_uuid_node = plist_dict_get_item(req_params_item_node, "uuid");
+         char* remove_uuid = NULL;
+         plist_get_string_val(req_params_item_uuid_node, &remove_uuid);
+-        assert(remove_uuid);
++        if (!remove_uuid) {
++            goto post_action_error;
++        }
+         int id  =  get_playlist_by_uuid(raop, remove_uuid);
+         if (id == raop->current_video) {
+             raop->current_video = -1;
+@@ -662,6 +660,12 @@
+         if (ptr) {
+             /* this is a master playlist */
+             const char *uri_prefix = get_uri_prefix(airplay_video);
++            if (!uri_prefix) {
++                /* late response for a previous video: the current one is a direct url */
++                free(playlist);
++                plist_mem_free(fcup_response_url);
++                goto post_action_error;
++            }
+             char ** uri_list = NULL;
+             int num_uri = 0;
+             char *uri_local_prefix = get_uri_local_prefix(airplay_video);
+--- a/lib/httpd.c
++++ b/lib/httpd.c
+@@ -21,6 +21,8 @@
+ #include <assert.h>
+ #include <stdbool.h>
+ #include <errno.h>
++#include <unistd.h>
++#include <sys/time.h>
+ 
+ #include "httpd.h"
+ #include "netutils.h"
+@@ -297,8 +299,15 @@
+         int sock_err = SOCKET_GET_ERROR();
+         logger_log(httpd->logger, LOGGER_ERR, "httpd: error in accept: %d %s",
+                    sock_err, SOCKET_ERROR_STRING(sock_err));
+-        return -1;
++        /* e.g. the client is gone already, or out of descriptors: must not end the server */
++        usleep(100000);
++        return 0;
+     }
++
++    /* a stalled peer must not block the only server thread */
++    struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+ 
+     local_saddrlen = sizeof(local_saddr);
+     ret = getsockname(fd, (struct sockaddr *)&local_saddr, &local_saddrlen);
+@@ -422,6 +431,9 @@
+             continue;
+         } else if (nfds_set == -1) {
+             int sock_err = SOCKET_GET_ERROR();
++            if (sock_err == SOCKET_ERRORNAME(EINTR)) {
++                continue;
++            }
+             logger_log(httpd->logger, LOGGER_ERR,
+                        "httpd error in select: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+             break;
+@@ -506,7 +518,7 @@
+                         httpd_remove_connection(httpd, connection, 0);
+                         break;
+                     } else if (ret == -1) {
+-                        if (errno == SOCKET_ERRORNAME(EAGAIN) || errno == SOCKET_ERRORNAME(EWOULDBLOCK) || errno == SOCKET_ERRORNAME(EINTR)) {
++                        if (errno == SOCKET_ERRORNAME(EINTR)) {
+                             continue;
+                         } else {
+                             httpd_remove_connection(httpd, connection, SOCKET_GET_ERROR());
+@@ -594,16 +606,18 @@
+                     data = http_response_get_data(response, &datalen);
+ 
+                     written = 0;
++                    bool send_failed = false;
+                     while (written < datalen) {
+                         ret = send(connection->socket_fd, data+written, datalen-written, 0);
+                         if (ret == -1) {
+                             logger_log(httpd->logger, LOGGER_ERR, "httpd error in sending data");
++                            send_failed = true;
+                             break;
+                         }
+                         written += ret;
+                     }
+ 
+-                    if (http_response_get_disconnect(response)) {
++                    if (send_failed || http_response_get_disconnect(response)) {
+                         logger_log(httpd->logger, LOGGER_INFO, "Disconnecting on software request");
+                         httpd_remove_connection(httpd, connection, 0);
+                     }
+--- a/lib/raop_rtp_mirror.c
++++ b/lib/raop_rtp_mirror.c
+@@ -311,6 +311,7 @@
+                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
+                            "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
+                 FD_CLR(stream_fd, &rfds);
++                CLOSESOCKET(stream_fd);
+                 stream_fd = -1;
+                 continue;
+             } else if (payload == NULL && ret == -1) {
+@@ -817,6 +818,7 @@
+                             logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "%s", plist_xml);
+                             free(plist_xml);
+                         }
++                        plist_free(root_node);
+                     }
+                 }
+                 break;
+@@ -839,6 +841,8 @@
+     if (stream_fd != -1) {
+         CLOSESOCKET(stream_fd);
+     }
++    free(payload);
++    free(sps_pps);
+ 
+     // Ensure running reflects the actual state
+     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
+@@ -854,8 +858,6 @@
+     }
+ 
+     if (unsupported_codec) {
+-        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
+-        raop_rtp_mirror_stop(raop_rtp_mirror);
+         raop_rtp_mirror->callbacks.video_reset(raop_rtp_mirror->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
+     }
+ 
+@@ -936,10 +938,10 @@
+ void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
+     assert(raop_rtp_mirror);
+ 
+-    /* Check that we are running and thread is not
+-     * joined (should never be while still running) */
++    /* the thread clears "running" itself when the stream ends, but still uses raop_rtp_mirror
++     * after that: it must always be joined before raop_rtp_mirror is freed */
+     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
+-    if (!raop_rtp_mirror->running || raop_rtp_mirror->joined) {
++    if (raop_rtp_mirror->joined) {
+         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
+         return;
+     }
