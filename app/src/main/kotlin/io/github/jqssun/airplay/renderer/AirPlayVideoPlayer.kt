@@ -6,6 +6,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -17,7 +18,9 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -65,6 +68,18 @@ class AirPlayVideoPlayer(private val context: Context) {
         override fun run() {
             _reportPlaybackInfo()
             mainHandler.postDelayed(this, REPORT_INTERVAL_MS)
+        }
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private val _stats = object : AnalyticsListener {
+        override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+            Log.i(TAG, "dropped $droppedFrames frames in ${elapsedMs}ms")
+        }
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime, format: Format, evaluation: DecoderReuseEvaluation?,
+        ) {
+            Log.i(TAG, "video ${format.width}x${format.height}@${format.frameRate} ${format.codecs} ${format.bitrate / 1000} kbit/s")
         }
     }
 
@@ -119,6 +134,7 @@ class AirPlayVideoPlayer(private val context: Context) {
         val retries = DefaultLoadErrorHandlingPolicy(LOAD_RETRIES)
         val sources = DefaultMediaSourceFactory(context).setLoadErrorHandlingPolicy(retries)
         val p = ExoPlayer.Builder(context, sources).build().also {
+            it.addAnalyticsListener(_stats)
             _listener = _listener(gen).also(it::addListener)
             pendingSurface?.let { s -> it.setVideoSurface(s) }
             it.volume = clientGain

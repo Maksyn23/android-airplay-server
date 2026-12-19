@@ -34,7 +34,7 @@ android {
         minSdk = 23
         targetSdk = 37
         versionCode = 36
-        versionName = "0.0.36-tv5"
+        versionName = "0.0.36-tv6"
 
         externalNativeBuild {
             cmake {
