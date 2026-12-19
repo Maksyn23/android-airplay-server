@@ -1,0 +1,82 @@
+/*
+ * host test, no device needed:
+ * cc -fsanitize=address,undefined -Iapp/src/main/cpp app/src/test/cpp/hls_audio_test.c \
+ *    app/src/main/cpp/hls_audio.c -o /tmp/hls_audio_test && /tmp/hls_audio_test
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hls_audio.h"
+
+#define ID(id, xtags) ",YT-EXT-XTAGS=\"" xtags "\",YT-EXT-AUDIO-CONTENT-ID=\"" id "\""
+#define MEDIA(group, def, name, lang, tail) \
+    "#EXT-X-MEDIA:URI=\"mlhls://localhost/" lang "/" group ".m3u8\",TYPE=AUDIO,GROUP-ID=\"" group \
+    "\",DEFAULT=" def ",NAME=\"" name "\",LANGUAGE=\"" lang "\"" tail "\n"
+#define VARIANT(uri, tail) "#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.4D401F,mp4a.40.2\"" tail "\n" uri "\n"
+
+/* acont=dubbed-auto, acont=original */
+#define EN_DUB ID("en-US.10", "ChQKBWFjb250EgtkdWJiZWQtYXV0bwoNCgRsYW5nEgVlbi1VUw")
+#define RU_ORIG ID("ru.4", "ChEKBWFjb250EghvcmlnaW5hbAoKCgRsYW5nEgJydQ")
+
+#define EN(group) MEDIA(group, "YES", "English - dubbed-auto", "en-US", EN_DUB)
+#define RU(group) MEDIA(group, "NO", "Russian - original", "ru", RU_ORIG)
+#define VIDEO VARIANT("mlhls://localhost/v.m3u8", ",AUDIO=\"233\"")
+
+static const struct {
+    const char *name;
+    const char *in;
+    const char *out;
+} cases[] = {
+    { "renditions ordered by group",
+      "#EXTM3U\n" EN("233") RU("233") EN("234") RU("234") VIDEO,
+      "#EXTM3U\n" RU("233") RU("234") VIDEO },
+    { "renditions ordered by language",
+      "#EXTM3U\n" EN("233") EN("234") RU("233") RU("234") VIDEO,
+      "#EXTM3U\n" RU("233") RU("234") VIDEO },
+    { "original has no youtube tags",
+      "#EXTM3U\n" EN("233") MEDIA("233", "NO", "Russian", "ru", "") VIDEO,
+      "#EXTM3U\n" MEDIA("233", "NO", "Russian", "ru", "") VIDEO },
+    { "original wins over a dub in the tv language",
+      "#EXTM3U\n" MEDIA("233", "YES", "Russian - dubbed-auto", "ru", ID("ru.10", "")) MEDIA("233", "NO", "Japanese - original", "ja", ID("ja.4", "")) VIDEO,
+      "#EXTM3U\n" MEDIA("233", "NO", "Japanese - original", "ja", ID("ja.4", "")) VIDEO },
+    { "long language codes",
+      "#EXTM3U\n" MEDIA("233", "YES", "Chinese - dubbed-auto", "zh-Hans", ID("zh-Hans.10", "")) RU("233") VIDEO,
+      "#EXTM3U\n" RU("233") VIDEO },
+    { "subtitles are kept",
+      "#EXTM3U\n" EN("233") "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"EN\",LANGUAGE=\"en\",URI=\"s\"\n" RU("233") VIDEO,
+      "#EXTM3U\n" "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"EN\",LANGUAGE=\"en\",URI=\"s\"\n" RU("233") VIDEO },
+    { "only names tell the dub",
+      "#EXTM3U\n" MEDIA("233", "YES", "English - dubbed-auto", "en", "") MEDIA("233", "NO", "Russian - original", "ru", "") VIDEO,
+      "#EXTM3U\n" MEDIA("233", "NO", "Russian - original", "ru", "") VIDEO },
+    { "no original at all: tv language",
+      "#EXTM3U\n" EN("233") MEDIA("233", "NO", "Russian - dubbed-auto", "ru", ID("ru.10", "")) VIDEO,
+      "#EXTM3U\n" MEDIA("233", "NO", "Russian - dubbed-auto", "ru", ID("ru.10", "")) VIDEO },
+    { "one variant per language",
+      "#EXTM3U\n" VARIANT("en", EN_DUB) VARIANT("ru", RU_ORIG) VARIANT("copy", ""),
+      "#EXTM3U\n" VARIANT("ru", RU_ORIG) },
+    { "variants: original has no tags",
+      "#EXTM3U\n" VARIANT("en", EN_DUB) VARIANT("copy", ""),
+      "#EXTM3U\n" VARIANT("copy", "") },
+    { "not youtube: untouched",
+      "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"A\",LANGUAGE=\"en\",URI=\"a\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"B\",LANGUAGE=\"ru\",URI=\"b\"\n" VIDEO,
+      "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"A\",LANGUAGE=\"en\",URI=\"a\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"B\",LANGUAGE=\"ru\",URI=\"b\"\n" VIDEO },
+    { "no trailing newline, crlf",
+      "#EXTM3U\r\n#EXT-X-STREAM-INF:BANDWIDTH=2" EN_DUB "\r\nen\r\n#EXT-X-STREAM-INF:BANDWIDTH=1" RU_ORIG "\r\nru",
+      "#EXTM3U\r\n#EXT-X-STREAM-INF:BANDWIDTH=1" RU_ORIG "\r\nru" },
+    { "broken attributes", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,NAME=\"x,YT-EXT-XTAGS=\n#EXT-X-STREAM-INF:\n#EXT-X-MEDIA:", NULL },
+    { "empty", "", "" },
+};
+
+int main(void) {
+    int failed = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char *out = hls_keep_original_audio(cases[i].in, "ru-RU:en-US", NULL);
+        int ok = out && (!cases[i].out || !strcmp(out, cases[i].out));
+        printf("%s %s\n", ok ? "ok  " : "FAIL", cases[i].name);
+        if (!ok) failed++, printf("--- got\n%s\n", out ? out : "(null)");
+        free(out);
+    }
+    return failed ? 1 : 0;
+}
