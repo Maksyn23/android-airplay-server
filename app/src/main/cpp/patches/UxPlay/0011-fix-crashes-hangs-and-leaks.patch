@@ -156,7 +156,18 @@
              set_next_media_uri_id(airplay_video, ++uri_num);
          } else if (!get_initial_fetch_complete(airplay_video)) {
              set_initial_fetch_complete(airplay_video);
-@@ -970,7 +981,12 @@
+@@ -860,7 +871,9 @@
+ 
+     id = get_playlist_by_uuid(raop, playback_uuid);
+ 
+-    if (id >= 0 && !get_playback_location(raop->airplay_video[id])) {
++    /* also start over if its playlists were not fetched completely: there is nothing to play */
++    if (id >= 0 && (!get_playback_location(raop->airplay_video[id]) ||
++                    (get_uri_prefix(raop->airplay_video[id]) && !get_initial_fetch_complete(raop->airplay_video[id])))) {
+         raop_destroy_airplay_video(raop, id);
+         id = -1;
+     }
+@@ -970,7 +983,12 @@
          set_uri_prefix(airplay_video, uri_prefix, strlen(uri_prefix));
          free (uri_prefix);
          set_next_media_uri_id(airplay_video, 0);
