@@ -123,10 +123,12 @@
          int id  =  get_playlist_by_uuid(raop, remove_uuid);
          if (id == raop->current_video) {
              raop->current_video = -1;
-@@ -658,6 +656,15 @@
+@@ -656,6 +654,15 @@
+     
+         if (logger_debug) {
              logger_log(raop->logger, LOGGER_DEBUG, "begin FCUP Response data:\n%s\nend FCUP Response data", playlist);
-         }
- 
++        }
++
 +        if (!get_uri_prefix(airplay_video)) {
 +            /* late response for a previous video: the current one is a direct url */
 +            free(playlist);
@@ -134,11 +136,9 @@
 +            plist_mem_free(type);
 +            plist_free(req_root_node);
 +            return;
-+        }
-+
+         }
+ 
          char *ptr = strstr(fcup_response_url, "/master.m3u8");
-         if (ptr) {
-             /* this is a master playlist */
 @@ -702,9 +709,13 @@
          int num_uri = get_num_media_uri(airplay_video);
          int uri_num = get_next_media_uri_id(airplay_video);
@@ -156,7 +156,7 @@
              set_next_media_uri_id(airplay_video, ++uri_num);
          } else if (!get_initial_fetch_complete(airplay_video)) {
              set_initial_fetch_complete(airplay_video);
-@@ -970,7 +981,11 @@
+@@ -970,7 +981,12 @@
          set_uri_prefix(airplay_video, uri_prefix, strlen(uri_prefix));
          free (uri_prefix);
          set_next_media_uri_id(airplay_video, 0);
@@ -166,6 +166,7 @@
 +            raop_destroy_airplay_video(raop, id);
 +            goto play_error;
 +        }
++        raop->callbacks.on_video_pending(raop->callbacks.cls);
      } else if (!strncmp(playback_location, "http://", strlen("http://")) ||
                 !strncmp(playback_location, "https://", strlen("https://"))) {
          set_playback_location(airplay_video, playback_location, strlen(playback_location));
@@ -353,3 +354,14 @@
  #include <assert.h>
  
  #include "raop.h"
+--- a/lib/raop.h
++++ b/lib/raop.h
+@@ -110,6 +110,8 @@
+     void  (*on_video_scrub) (void *cls, const float position);
+     void  (*on_video_rate) (void *cls, const float rate);
+     void  (*on_video_stop) (void *cls);
++    /* a new video is accepted, its playlists are still being fetched */
++    void  (*on_video_pending)(void *cls);
+     void  (*on_video_acquire_playback_info) (void *cls, playback_info_t *playback_video);
+     float  (*on_video_playlist_remove) (void *cls);
+ };

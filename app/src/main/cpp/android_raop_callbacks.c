@@ -149,9 +149,9 @@ static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data
     (*env)->DeleteLocalRef(env, arr);
 }
 
-static void _conn_init(void *cls) {
+/* a playback-info poll that still sees the previous video as finished would shut the session down */
+static void _clear_finished(void *cls) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
-    /* fires for every connection including the player's own hls fetches: clear only a stale sentinel */
     pthread_mutex_lock(&ctx->playback_info_lock);
     if (ctx->playback_duration == -1.0) {
         ctx->playback_position = 0.0;
@@ -160,6 +160,12 @@ static void _conn_init(void *cls) {
         ctx->playback_ready = 0;
     }
     pthread_mutex_unlock(&ctx->playback_info_lock);
+}
+
+static void _conn_init(void *cls) {
+    android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    /* fires for every connection including the player's own hls fetches: clears only a stale sentinel */
+    _clear_finished(cls);
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_conn_init);
@@ -442,6 +448,7 @@ void android_callbacks_fill(raop_callbacks_t *cbs, android_callback_ctx_t *ctx) 
     cbs->on_video_scrub = _video_scrub;
     cbs->on_video_rate = _video_rate;
     cbs->on_video_stop = _video_stop;
+    cbs->on_video_pending = _clear_finished;
     cbs->on_video_acquire_playback_info = _video_acquire_playback_info;
     cbs->on_video_playlist_remove = _video_playlist_remove;
     if (ctx->require_pin) {
