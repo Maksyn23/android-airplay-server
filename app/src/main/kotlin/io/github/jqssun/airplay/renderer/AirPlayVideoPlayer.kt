@@ -77,11 +77,8 @@ class AirPlayVideoPlayer(private val context: Context) {
         }
         override fun onPlayerError(error: PlaybackException) {
             Log.w(TAG, "playback error", error)
-            if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
-                player?.run { seekToDefaultPosition(); prepare() }
-                return
-            }
             if (_isTransient(error) && recoveries < MAX_RECOVERIES) {
+                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) player?.seekToDefaultPosition()
                 recoveries++
                 recovering = true
                 onError?.invoke("${error.errorCodeName}, retry $recoveries/$MAX_RECOVERIES")
@@ -225,6 +222,7 @@ class AirPlayVideoPlayer(private val context: Context) {
 
     @androidx.annotation.OptIn(UnstableApi::class)
     private fun _isTransient(error: PlaybackException) = when (error.errorCode) {
+        PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
         PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> true

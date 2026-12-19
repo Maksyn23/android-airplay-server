@@ -40,6 +40,7 @@ typedef struct {
     span_t lang;
     span_t name;
     span_t id;
+    span_t group;    /* GROUP-ID of a rendition, AUDIO of a variant */
 } line_t;
 
 static bool _starts(span_t s, const char *prefix) {
@@ -148,6 +149,7 @@ static size_t _split(const char *playlist, line_t *lines) {
                 l->id = _attr(body, "YT-EXT-AUDIO-CONTENT-ID");
                 l->lang = _attr(body, "LANGUAGE");
                 l->name = _attr(body, "NAME");
+                l->group = _attr(body, l->media ? "GROUP-ID" : "AUDIO");
                 l->is_default = _equals(_attr(body, "DEFAULT"), "YES");
                 l->kind = _kind(_attr(body, "YT-EXT-XTAGS"), l->id, l->name);
             }
@@ -203,25 +205,57 @@ static void _filter_media(line_t *lines, size_t count, const char *langs, const 
     }
 }
 
+/* a group that offered dubs only is empty now: a variant using it would be silent */
+static bool _lost_audio(const line_t *variant, const line_t *lines, size_t count) {
+    bool known = false;
+    for (size_t i = 0; i < count; i++) {
+        if (!lines[i].media || !_same(lines[i].group, variant->group)) continue;
+        if (!lines[i].drop) return false;
+        known = true;
+    }
+    return known;
+}
+
+static void _drop_variants(line_t *lines, size_t count, bool (*drop_variant)(const line_t *, const line_t *, size_t)) {
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (lines[i].variant && !drop_variant(&lines[i], lines, count)) kept++;
+    }
+    if (!kept) return;
+    bool drop = false;
+    for (size_t i = 0; i < count; i++) {
+        line_t *l = &lines[i];
+        if (l->variant) drop = drop_variant(l, lines, count);
+        if (!drop) continue;
+        l->drop = true;
+        /* the variant ends with its uri line */
+        if (*l->text.ptr != '#' && *l->text.ptr != '\n' && *l->text.ptr != '\r') drop = false;
+    }
+}
+
+static bool _is_dub(const line_t *variant, const line_t *lines, size_t count) {
+    (void) lines;
+    (void) count;
+    return variant->kind == DUB;
+}
+
+static bool _is_not_original(const line_t *variant, const line_t *lines, size_t count) {
+    (void) lines;
+    (void) count;
+    return variant->kind != ORIGINAL;
+}
+
 static void _filter_variants(line_t *lines, size_t count) {
+    _drop_variants(lines, count, _lost_audio);
     int total[3] = {0};
     for (size_t i = 0; i < count; i++) {
         if (lines[i].variant) total[lines[i].kind]++;
     }
     if (!total[DUB]) return;
     LOG("hls variants: %d original, %d untagged, %d dubbed", total[ORIGINAL], total[UNTAGGED], total[DUB]);
-    if (!total[ORIGINAL] && !total[UNTAGGED]) return;
     /* untagged variants copy the original; not needed if it is complete on its own */
-    bool drop_untagged = total[ORIGINAL] >= total[UNTAGGED] && total[ORIGINAL] > 0;
-    bool drop = false;
-    for (size_t i = 0; i < count; i++) {
-        line_t *l = &lines[i];
-        if (l->variant) drop = l->kind == DUB || (l->kind == UNTAGGED && drop_untagged);
-        if (!drop) continue;
-        l->drop = true;
-        /* the variant ends with its uri line */
-        if (*l->text.ptr != '#' && *l->text.ptr != '\n' && *l->text.ptr != '\r') drop = false;
-    }
+    bool complete = total[ORIGINAL] >= total[UNTAGGED] && total[ORIGINAL] > 0;
+    _drop_variants(lines, count, complete ? _is_not_original : _is_dub);
 }
 
 char *hls_keep_original_audio(const char *playlist, const char *langs, const char *sender_choice) {
@@ -237,7 +271,7 @@ char *hls_keep_original_audio(const char *playlist, const char *langs, const cha
         free(out);
         return NULL;
     }
-    for (size_t i = 0; i < count; i++) lines[i].lang.ptr = lines[i].name.ptr = lines[i].id.ptr = "";
+    for (size_t i = 0; i < count; i++) lines[i].lang.ptr = lines[i].name.ptr = lines[i].id.ptr = lines[i].group.ptr = "";
     _split(playlist, lines);
     _filter_media(lines, count, langs, sender_choice);
     _filter_variants(lines, count);

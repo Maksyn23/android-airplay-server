@@ -49,19 +49,20 @@
  	    uri  = (char *) calloc(len + 1, sizeof(char));
          if (!uri) {
              printf("Memory allocation failure (uri)\n");
-@@ -641,6 +646,9 @@
+@@ -641,6 +646,10 @@
      char *first = fcup_response_data;
      char *new = new_master;
      char *last = strstr(first, uri_prefix);
 +    if (!last) {
 +        memcpy(new, first, new_len);
++        byte_count = new_len;
 +    }
      counter  = 0;
      while (last != NULL) {
          counter++;
 --- a/lib/http_handlers.h
 +++ b/lib/http_handlers.h
-@@ -109,9 +109,8 @@
+@@ -109,12 +109,11 @@
      const char *url = http_request_get_url(request);
      const char *data = strstr(url, "?");
      float scrub_position = 0.0f;
@@ -72,8 +73,12 @@
 +        const char *position = data + 1;
          char *end = NULL;
          double value = strtod(position, &end);
-         if (end && end != position) {
-@@ -132,9 +131,8 @@
+-        if (end && end != position) {
++        if (end && end != position && isfinite(value)) {
+             scrub_position = (float) value;
+             logger_log(raop->logger, LOGGER_DEBUG, "http_handler_scrub: got position = %.6f",
+                        scrub_position);	  
+@@ -132,12 +131,11 @@
      const char *url = http_request_get_url(request);
      const char *data = strstr(url, "?");
      float rate_value = 0.0f;
@@ -84,7 +89,11 @@
 +        const char *rate = data + 1;
          char *end = NULL;
          float value = strtof(rate, &end);
-         if (end && end != rate) {
+-        if (end && end != rate) {
++        if (end && end != rate && isfinite(value)) {
+             rate_value =  value;
+             logger_log(raop->logger, LOGGER_DEBUG, "http_handler_rate: got rate = %.6f", rate_value);
+         }
 @@ -205,6 +203,7 @@
          if (!req_value_node || !PLIST_IS_ARRAY(req_value_node)) {	  
              logger_log(raop->logger, LOGGER_INFO, "POST /setProperty?selectedMediaArray"
@@ -114,19 +123,20 @@
          int id  =  get_playlist_by_uuid(raop, remove_uuid);
          if (id == raop->current_video) {
              raop->current_video = -1;
-@@ -662,6 +660,12 @@
+@@ -658,6 +656,13 @@
+             logger_log(raop->logger, LOGGER_DEBUG, "begin FCUP Response data:\n%s\nend FCUP Response data", playlist);
+         }
+ 
++        if (!get_uri_prefix(airplay_video)) {
++            /* late response for a previous video: the current one is a direct url */
++            free(playlist);
++            plist_mem_free(fcup_response_url);
++            goto post_action_error;
++        }
++
+         char *ptr = strstr(fcup_response_url, "/master.m3u8");
          if (ptr) {
              /* this is a master playlist */
-             const char *uri_prefix = get_uri_prefix(airplay_video);
-+            if (!uri_prefix) {
-+                /* late response for a previous video: the current one is a direct url */
-+                free(playlist);
-+                plist_mem_free(fcup_response_url);
-+                goto post_action_error;
-+            }
-             char ** uri_list = NULL;
-             int num_uri = 0;
-             char *uri_local_prefix = get_uri_local_prefix(airplay_video);
 --- a/lib/httpd.c
 +++ b/lib/httpd.c
 @@ -21,6 +21,8 @@
@@ -138,7 +148,7 @@
  
  #include "httpd.h"
  #include "netutils.h"
-@@ -297,8 +299,15 @@
+@@ -297,9 +299,16 @@
          int sock_err = SOCKET_GET_ERROR();
          logger_log(httpd->logger, LOGGER_ERR, "httpd: error in accept: %d %s",
                     sock_err, SOCKET_ERROR_STRING(sock_err));
@@ -147,14 +157,15 @@
 +        usleep(100000);
 +        return 0;
      }
-+
+ 
 +    /* a stalled peer must not block the only server thread */
 +    struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
 +    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 +    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
- 
++
      local_saddrlen = sizeof(local_saddr);
      ret = getsockname(fd, (struct sockaddr *)&local_saddr, &local_saddrlen);
+     if (ret == -1) {
 @@ -422,6 +431,9 @@
              continue;
          } else if (nfds_set == -1) {
@@ -165,7 +176,25 @@
              logger_log(httpd->logger, LOGGER_ERR,
                         "httpd error in select: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
              break;
-@@ -506,7 +518,7 @@
+@@ -433,8 +445,6 @@
+             if (ret == -1) {
+                 logger_log(httpd->logger, LOGGER_ERR, "httpd error in accept ipv4");
+                 break;
+-            } else if (ret == 0) {
+-                continue;
+             }
+         }
+         if (httpd->open_connections < httpd->max_connections &&
+@@ -443,8 +453,6 @@
+             if (ret == -1) {
+                 logger_log(httpd->logger, LOGGER_ERR, "httpd error in accept ipv6");
+                 break;
+-            } else if (ret == 0) {
+-                continue;
+             }
+         }
+         for (int i = 0; i < httpd->max_connections; i++) {
+@@ -506,7 +514,7 @@
                          httpd_remove_connection(httpd, connection, 0);
                          break;
                      } else if (ret == -1) {
@@ -174,7 +203,7 @@
                              continue;
                          } else {
                              httpd_remove_connection(httpd, connection, SOCKET_GET_ERROR());
-@@ -594,16 +606,18 @@
+@@ -594,16 +602,18 @@
                      data = http_response_get_data(response, &datalen);
  
                      written = 0;
@@ -244,3 +273,45 @@
          MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
          return;
      }
+--- a/lib/fcup_request.h
++++ b/lib/fcup_request.h
+@@ -91,13 +91,26 @@
+     free(plist_xml);
+ 
+     const char *http_request = http_response_get_data(request, &requestlen); 
+-    int send_len = send(socket_fd, http_request, requestlen, 0);
+-    if (send_len < 0) {
++    int send_len = 0;
++    while (send_len < requestlen) {
++        int ret = send(socket_fd, http_request + send_len, requestlen - send_len, 0);
++        if (ret < 0 && SOCKET_GET_ERROR() == SOCKET_ERRORNAME(EINTR)) {
++            continue;
++        }
++        if (ret <= 0) {
++            break;
++        }
++        send_len += ret;
++    }
++    if (send_len < requestlen) {
+         int sock_err = SOCKET_GET_ERROR();
+ 	logger_log(raop->logger, LOGGER_ERR, "fcup_request: send  error %d:%s\n",
+ 		 sock_err, SOCKET_ERROR_STRING(sock_err));
+ 	http_response_destroy(request);
+-        /* shut down connection? */
++        /* the stream is out of sync after a partial request: httpd removes the closed connection */
++        if (socket_fd >= 0) {
++            shutdown(socket_fd, SHUT_RDWR);
++        }
+         return -1;
+     }
+ 
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -17,6 +17,7 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <math.h>
+ #include <assert.h>
+ 
+ #include "raop.h"
