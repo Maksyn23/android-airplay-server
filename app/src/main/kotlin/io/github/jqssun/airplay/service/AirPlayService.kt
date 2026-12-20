@@ -653,10 +653,17 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         _lastVideoPollAt = SystemClock.elapsedRealtime()
     }
 
-    override fun onVideoPending() = _showReceiver()
+    // shown already while its playlists were fetched: the user may have left the app since
+    @Volatile private var _shownForPending = false
+
+    override fun onVideoPending() {
+        _shownForPending = true
+        _showReceiver()
+    }
 
     override fun onVideoPlay(location: String, startPositionSeconds: Float) {
-        _showReceiver()
+        if (!_shownForPending) _showReceiver()
+        _shownForPending = false
         _videoLocation.value = location
         _videoPlaySeq.value++
         _videoPollSuppressed = false
@@ -679,7 +686,10 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         airPlayVideoPlayer.setRate(rate)
     }
 
-    override fun onVideoStop() = _endVideoPlayback("AirPlay Video stopped")
+    override fun onVideoStop() {
+        _shownForPending = false
+        _endVideoPlayback("AirPlay Video stopped")
+    }
 
     override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean) {
         clearPin()
