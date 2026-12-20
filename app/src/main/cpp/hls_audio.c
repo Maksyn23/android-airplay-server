@@ -23,9 +23,9 @@
 #define MEDIA_TAG "#EXT-X-MEDIA:"
 #define VARIANT_TAG "#EXT-X-STREAM-INF:"
 
-/* shorter side of the picture */
-#define MIN_QUALITY 480
-#define FULL_QUALITY 1080
+/* see _quality; the minimum is 480p */
+#define MIN_QUALITY 440
+#define FULL_QUALITY 1000
 
 typedef enum { UNTAGGED, ORIGINAL, DUB } kind_t;
 
@@ -301,21 +301,27 @@ char *hls_keep_original_audio(const char *playlist, const char *langs, const cha
     return _join(playlist, lines, count);
 }
 
-/* the shorter side, so that portrait videos are treated alike; 0 if unknown */
+/* how much of a 1080p screen the fitted picture fills with real pixels, per mille; -1 if unknown */
 static int _quality(const line_t *variant) {
     span_t res = _attr(variant->text, "RESOLUTION");
     int w = 0;
     int h = 0;
     char buf[24] = {0};
-    if (res.len >= sizeof(buf)) return 0;
+    if (!res.len || res.len >= sizeof(buf)) return -1;
     memcpy(buf, res.ptr, res.len);
-    if (sscanf(buf, "%dx%d", &w, &h) != 2) return 0;
-    return w < h ? w : h;
+    if (sscanf(buf, "%5dx%5d", &w, &h) != 2 || w <= 0 || h <= 0) return -1;
+    int by_width = w * 1000 / 1920;
+    int by_height = h * 1000 / 1080;
+    int quality = by_width > by_height ? by_width : by_height;
+    return quality < FULL_QUALITY ? quality : FULL_QUALITY;
 }
 
 static bool _is_h264(const line_t *variant) {
     span_t codecs = _attr(variant->text, "CODECS");
-    return _contains(codecs.ptr, codecs.len, "avc1");
+    for (size_t i = 0; i + 4 <= codecs.len; i++) {
+        if (!strncasecmp(codecs.ptr + i, "avc1", 4) || !strncasecmp(codecs.ptr + i, "avc3", 4)) return true;
+    }
+    return false;
 }
 
 static bool _is_slow(const line_t *variant, const line_t *lines, size_t count) {
@@ -330,14 +336,15 @@ char *hls_keep_fast_variants(const char *playlist) {
     if (!lines) return NULL;
     int best = 0;
     int best_h264 = 0;
+    bool known = true;
     for (size_t i = 0; i < count; i++) {
         if (!lines[i].variant) continue;
         int quality = _quality(&lines[i]);
+        known &= quality >= 0;
         if (quality > best) best = quality;
         if (_is_h264(&lines[i]) && quality > best_h264) best_h264 = quality;
     }
-    if (best > FULL_QUALITY) best = FULL_QUALITY;
-    if (best_h264 >= MIN_QUALITY && best_h264 >= best) {
+    if (known && best_h264 >= MIN_QUALITY && best_h264 >= best) {
         _drop_variants(lines, count, _is_slow);
         for (size_t i = 0; i < count; i++) {
             if (!lines[i].media) continue;
