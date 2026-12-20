@@ -653,7 +653,10 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         _lastVideoPollAt = SystemClock.elapsedRealtime()
     }
 
+    override fun onVideoPending() = _wakeScreen()
+
     override fun onVideoPlay(location: String, startPositionSeconds: Float) {
+        _wakeScreen()
         _videoLocation.value = location
         _videoPlaySeq.value++
         _videoPollSuppressed = false
@@ -887,7 +890,10 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     override fun onMirrorRunning(running: Boolean) {
-        if (running) videoRenderer.startSession() else {
+        if (running) {
+            _wakeScreen()
+            videoRenderer.startSession()
+        } else {
             videoRenderer.stopSession()
             _mirroringActive.value = false
         }
@@ -1144,6 +1150,19 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         return builder.build()
     }
 
+    // a tv in standby keeps its network: the sender finds and reaches it, but nobody turns the screen on.
+    // not on mere connections, which senders also make to look for receivers
+    private fun _wakeScreen() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (pm.isInteractive || !shouldLaunchOnConnect()) return
+        log("Waking the screen")
+        @Suppress("DEPRECATION")
+        pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "airplay:wake")
+            .acquire(WAKE_HOLD_MS)
+        // the one started on connect was covered while the screen was off
+        launchMainActivity()
+    }
+
     private fun launchMainActivity() {
         Handler(Looper.getMainLooper()).post {
             val launchIntent = Intent(this, MainActivity::class.java)
@@ -1193,6 +1212,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         const val VIDEO_SEEK_STEP_MS = 10_000L
         const val VIDEO_POLL_PENDING_TIMEOUT_MS = 3_000L
 
+        private const val WAKE_HOLD_MS = 5_000L
         private const val AUDIO_CONFIG_DEBOUNCE_MS = 500L
         private const val SERVER_RESTART_DEBOUNCE_MS = 500L
 

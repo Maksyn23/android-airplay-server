@@ -75,14 +75,48 @@ static const struct {
     { "empty", "", "" },
 };
 
+#define RES(uri, res, codec, group) \
+    "#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"" codec ",mp4a.40.2\",RESOLUTION=" res ",AUDIO=\"" group "\"\n" uri "\n"
+
+static const struct {
+    const char *name;
+    const char *in;
+    const char *out;
+} fast_cases[] = {
+    { "h264 from 480p with its audio",
+      "#EXTM3U\n" RU("233") RU("234") RES("a", "1920x1080", "vp09.00.40.08", "234") RES("b", "426x240", "avc1.4D4015", "233") RES("c", "854x480", "avc1.4D401E", "234") RES("d", "1920x1080", "avc1.640028", "234"),
+      "#EXTM3U\n" RU("234") RES("c", "854x480", "avc1.4D401E", "234") RES("d", "1920x1080", "avc1.640028", "234") },
+    { "1440p vp9 does not matter above 1080p h264",
+      "#EXTM3U\n" RES("a", "2560x1440", "vp09.00.50.08", "234") RES("d", "1920x1080", "avc1.640028", "234"),
+      "#EXTM3U\n" RES("d", "1920x1080", "avc1.640028", "234") },
+    { "portrait",
+      "#EXTM3U\n" RES("a", "1080x1920", "vp09.00.40.08", "234") RES("b", "360x640", "avc1.4D401E", "234") RES("d", "1080x1920", "avc1.640028", "234"),
+      "#EXTM3U\n" RES("d", "1080x1920", "avc1.640028", "234") },
+    { "better quality only in vp9: untouched",
+      "#EXTM3U\n" RU("233") RES("a", "1920x1080", "vp09.00.40.08", "234") RES("c", "854x480", "avc1.4D401E", "234"),
+      "#EXTM3U\n" RU("233") RES("a", "1920x1080", "vp09.00.40.08", "234") RES("c", "854x480", "avc1.4D401E", "234") },
+    { "low quality only: untouched",
+      "#EXTM3U\n" RES("b", "426x240", "avc1.4D4015", "233") RES("c", "640x360", "avc1.4D401E", "234"),
+      "#EXTM3U\n" RES("b", "426x240", "avc1.4D4015", "233") RES("c", "640x360", "avc1.4D401E", "234") },
+    { "no resolution: untouched", "#EXTM3U\n" VIDEO, "#EXTM3U\n" VIDEO },
+    { "empty (fast)", "", "" },
+};
+
+static int check(const char *name, char *out, const char *expected) {
+    int ok = out && (!expected || !strcmp(out, expected));
+    printf("%s %s\n", ok ? "ok  " : "FAIL", name);
+    if (!ok) printf("--- got\n%s\n", out ? out : "(null)");
+    free(out);
+    return !ok;
+}
+
 int main(void) {
     int failed = 0;
+    for (size_t i = 0; i < sizeof(fast_cases) / sizeof(*fast_cases); i++) {
+        failed += check(fast_cases[i].name, hls_keep_fast_variants(fast_cases[i].in), fast_cases[i].out);
+    }
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
-        char *out = hls_keep_original_audio(cases[i].in, "ru-RU:en-US", NULL);
-        int ok = out && (!cases[i].out || !strcmp(out, cases[i].out));
-        printf("%s %s\n", ok ? "ok  " : "FAIL", cases[i].name);
-        if (!ok) failed++, printf("--- got\n%s\n", out ? out : "(null)");
-        free(out);
+        failed += check(cases[i].name, hls_keep_original_audio(cases[i].in, "ru-RU:en-US", NULL), cases[i].out);
     }
     return failed ? 1 : 0;
 }

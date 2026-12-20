@@ -23,6 +23,10 @@
 #define MEDIA_TAG "#EXT-X-MEDIA:"
 #define VARIANT_TAG "#EXT-X-STREAM-INF:"
 
+/* shorter side of the picture */
+#define MIN_QUALITY 480
+#define FULL_QUALITY 1080
+
 typedef enum { UNTAGGED, ORIGINAL, DUB } kind_t;
 
 typedef struct {
@@ -258,30 +262,94 @@ static void _filter_variants(line_t *lines, size_t count) {
     _drop_variants(lines, count, complete ? _is_not_original : _is_dub);
 }
 
-char *hls_keep_original_audio(const char *playlist, const char *langs, const char *sender_choice) {
-    if (!strstr(playlist, "YT-EXT-AUDIO-CONTENT-ID=") && !strstr(playlist, "YT-EXT-XTAGS=") &&
-        !strstr(playlist, " - dubbed")) {
-        return strdup(playlist);
+static line_t *_parse(const char *playlist, size_t *count) {
+    *count = _split(playlist, NULL);
+    line_t *lines = calloc(*count + 1, sizeof(line_t));
+    if (!lines) return NULL;
+    for (size_t i = 0; i < *count; i++) {
+        lines[i].lang.ptr = lines[i].name.ptr = lines[i].id.ptr = lines[i].group.ptr = "";
     }
-    size_t count = _split(playlist, NULL);
-    line_t *lines = calloc(count, sizeof(line_t));
-    char *out = malloc(strlen(playlist) + 1);
-    if (!lines || !out) {
-        free(lines);
-        free(out);
-        return NULL;
-    }
-    for (size_t i = 0; i < count; i++) lines[i].lang.ptr = lines[i].name.ptr = lines[i].id.ptr = lines[i].group.ptr = "";
     _split(playlist, lines);
-    _filter_media(lines, count, langs, sender_choice);
-    _filter_variants(lines, count);
+    return lines;
+}
+
+/* frees lines */
+static char *_join(const char *playlist, line_t *lines, size_t count) {
+    char *out = malloc(strlen(playlist) + 1);
     char *pos = out;
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; out && i < count; i++) {
         if (lines[i].drop) continue;
         memcpy(pos, lines[i].text.ptr, lines[i].text.len);
         pos += lines[i].text.len;
     }
-    *pos = '\0';
+    if (out) *pos = '\0';
     free(lines);
     return out;
+}
+
+static bool _is_youtube(const char *playlist) {
+    return strstr(playlist, "YT-EXT-AUDIO-CONTENT-ID=") || strstr(playlist, "YT-EXT-XTAGS=");
+}
+
+char *hls_keep_original_audio(const char *playlist, const char *langs, const char *sender_choice) {
+    if (!_is_youtube(playlist) && !strstr(playlist, " - dubbed")) return strdup(playlist);
+    size_t count;
+    line_t *lines = _parse(playlist, &count);
+    if (!lines) return NULL;
+    _filter_media(lines, count, langs, sender_choice);
+    _filter_variants(lines, count);
+    return _join(playlist, lines, count);
+}
+
+/* the shorter side, so that portrait videos are treated alike; 0 if unknown */
+static int _quality(const line_t *variant) {
+    span_t res = _attr(variant->text, "RESOLUTION");
+    int w = 0;
+    int h = 0;
+    char buf[24] = {0};
+    if (res.len >= sizeof(buf)) return 0;
+    memcpy(buf, res.ptr, res.len);
+    if (sscanf(buf, "%dx%d", &w, &h) != 2) return 0;
+    return w < h ? w : h;
+}
+
+static bool _is_h264(const line_t *variant) {
+    span_t codecs = _attr(variant->text, "CODECS");
+    return _contains(codecs.ptr, codecs.len, "avc1");
+}
+
+static bool _is_slow(const line_t *variant, const line_t *lines, size_t count) {
+    (void) lines;
+    (void) count;
+    return !_is_h264(variant) || _quality(variant) < MIN_QUALITY;
+}
+
+char *hls_keep_fast_variants(const char *playlist) {
+    size_t count;
+    line_t *lines = _parse(playlist, &count);
+    if (!lines) return NULL;
+    int best = 0;
+    int best_h264 = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!lines[i].variant) continue;
+        int quality = _quality(&lines[i]);
+        if (quality > best) best = quality;
+        if (_is_h264(&lines[i]) && quality > best_h264) best_h264 = quality;
+    }
+    if (best > FULL_QUALITY) best = FULL_QUALITY;
+    if (best_h264 >= MIN_QUALITY && best_h264 >= best) {
+        _drop_variants(lines, count, _is_slow);
+        for (size_t i = 0; i < count; i++) {
+            if (!lines[i].media) continue;
+            bool used = false;
+            for (size_t j = 0; j < count && !used; j++) {
+                used = lines[j].variant && !lines[j].drop && _same(lines[j].group, lines[i].group);
+            }
+            lines[i].drop = !used;
+        }
+    }
+    int requests = 0;
+    for (size_t i = 0; i < count; i++) requests += (lines[i].media || lines[i].variant) && !lines[i].drop;
+    LOG("hls playlists to fetch: %d", requests);
+    return _join(playlist, lines, count);
 }

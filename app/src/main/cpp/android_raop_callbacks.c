@@ -80,6 +80,7 @@ void android_callbacks_init(android_callback_ctx_t *ctx, JNIEnv *env, jobject ca
     ctx->on_dacp_id = (*env)->GetMethodID(env, cls, "onDacpId", "(Ljava/lang/String;Ljava/lang/String;)V");
     ctx->on_mirror_running = (*env)->GetMethodID(env, cls, "onMirrorRunning", "(Z)V");
     ctx->on_video_play = (*env)->GetMethodID(env, cls, "onVideoPlay", "(Ljava/lang/String;F)V");
+    ctx->on_video_pending = (*env)->GetMethodID(env, cls, "onVideoPending", "()V");
     ctx->on_video_scrub = (*env)->GetMethodID(env, cls, "onVideoScrub", "(F)V");
     ctx->on_video_rate = (*env)->GetMethodID(env, cls, "onVideoRate", "(F)V");
     ctx->on_video_stop = (*env)->GetMethodID(env, cls, "onVideoStop", "()V");
@@ -344,6 +345,14 @@ static void _video_play(void *cls, const char *location, const float start_posit
     (*env)->DeleteLocalRef(env, jloc);
 }
 
+static void _video_pending(void *cls) {
+    android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    _clear_finished(cls);
+    JNIEnv *env = _get_env(ctx);
+    if (!env) return;
+    (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_pending);
+}
+
 /* self-driven senders (macOS) latch their scrubber timeline at /play; hold the response
    until the player reports ready so that read must carry the real duration */
 static void _video_wait_ready(void *cls) {
@@ -448,7 +457,7 @@ void android_callbacks_fill(raop_callbacks_t *cbs, android_callback_ctx_t *ctx) 
     cbs->on_video_scrub = _video_scrub;
     cbs->on_video_rate = _video_rate;
     cbs->on_video_stop = _video_stop;
-    cbs->on_video_pending = _clear_finished;
+    cbs->on_video_pending = _video_pending;
     cbs->on_video_acquire_playback_info = _video_acquire_playback_info;
     cbs->on_video_playlist_remove = _video_playlist_remove;
     if (ctx->require_pin) {
