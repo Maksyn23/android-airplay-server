@@ -653,6 +653,8 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         _lastVideoPollAt = SystemClock.elapsedRealtime()
     }
 
+    override fun onVideoPending() = _showReceiver()
+
     override fun onVideoPlay(location: String, startPositionSeconds: Float) {
         _videoLocation.value = location
         _videoPlaySeq.value++
@@ -685,6 +687,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         if (!usingScreen) _setPlaying(true)
         if (!usingScreen && !_audioOnly.value) {
             // pure music streaming (not screen mirroring audio)
+            _showReceiver()
             _setAudioOnly(true)
         }
         log("Audio format: ct=$ct spf=$spf screen=$usingScreen")
@@ -796,10 +799,8 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     override fun onConnectionInit() {
-        val firstConnection = _connectionCount.value == 0
         _connectionCount.value++
         log("Sender connected (${_connectionCount.value})")
-        if (firstConnection && shouldLaunchOnConnect()) launchMainActivity()
     }
 
     override fun onConnectionDestroy() {
@@ -841,6 +842,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         if (_lastPin == pin) return
         _lastPin = pin
         pinCallback?.invoke(pin)
+        _showReceiver()
         _updateMediaNotification()
     }
 
@@ -887,7 +889,10 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     override fun onMirrorRunning(running: Boolean) {
-        if (running) videoRenderer.startSession() else {
+        if (running) {
+            _showReceiver()
+            videoRenderer.startSession()
+        } else {
             videoRenderer.stopSession()
             _mirroringActive.value = false
         }
@@ -1144,6 +1149,20 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         return builder.build()
     }
 
+    // once something is really sent: senders also connect just to look for receivers. a tv in standby
+    // keeps its network, so it is found and reached, but nobody else turns its screen on
+    private fun _showReceiver() {
+        if (!shouldLaunchOnConnect()) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isInteractive) {
+            log("Waking the screen")
+            @Suppress("DEPRECATION")
+            pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "airplay:wake")
+                .acquire(WAKE_HOLD_MS)
+        }
+        launchMainActivity()
+    }
+
     private fun launchMainActivity() {
         Handler(Looper.getMainLooper()).post {
             val launchIntent = Intent(this, MainActivity::class.java)
@@ -1193,6 +1212,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         const val VIDEO_SEEK_STEP_MS = 10_000L
         const val VIDEO_POLL_PENDING_TIMEOUT_MS = 3_000L
 
+        private const val WAKE_HOLD_MS = 5_000L
         private const val AUDIO_CONFIG_DEBOUNCE_MS = 500L
         private const val SERVER_RESTART_DEBOUNCE_MS = 500L
 

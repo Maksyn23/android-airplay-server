@@ -8,7 +8,7 @@
  
  #define MEDIA_PLAYLIST_REFRESH_SECS 5
  
-@@ -325,228 +326,16 @@
+@@ -325,228 +326,21 @@
      airplay_video->master_playlist = master_playlist;
      pthread_mutex_unlock(&airplay_video->media_data_store_lock);
  }
@@ -20,7 +20,7 @@
 -    char code[6];
 -    char *name;
 -} language_t;
--
+ 
 -language_t* master_playlist_process_language(const char * data, int *slices, int *language_count) {
 -    *language_count = 0;
 -    const char *ptr = data;
@@ -100,7 +100,7 @@
 -    languages[count + 1].len = strlen(ptr);
 -    *languages[count + 1].code = '\0';
 -    languages[count + 1].name = NULL;
- 
+-
 -    length += languages[count + 1].len;
 -    assert(length == strlen(data));
 -    *slices = count + 2;
@@ -184,7 +184,11 @@
 -                break;
 -            }
 -        }
--    }
++    free(master_playlist);
++    char *fast = hls_keep_fast_variants(selected);
++    if (!fast) {
++        return selected;
+     }
 -
 -    if (!code) {
 -        code = languages[i_default].code;
@@ -238,13 +242,13 @@
 -    free (master_playlist);
 -    
 -    return new_master_playlist;
-+    free(master_playlist);
-+    return selected;
++    free(selected);
++    return fast;
  }
  
  char *get_master_playlist(airplay_video_t *airplay_video) {
---- a/lib/http_handlers.h	2026-12-19 12:46:24
-+++ b/lib/http_handlers.h	2026-12-19 12:46:24
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
 @@ -180,8 +180,11 @@
      */
  
