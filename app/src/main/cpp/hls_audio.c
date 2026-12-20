@@ -324,12 +324,13 @@ static bool _is_h264(const line_t *variant) {
     return false;
 }
 
-/* playlists are fetched by absolute uri only: without one there would be nothing left to play */
-static bool _has_absolute_uri(const line_t *lines, size_t count, size_t variant) {
+/* what the sender can be asked for: absolute and without a query */
+static bool _is_fetchable(const line_t *lines, size_t count, size_t variant) {
     for (size_t i = variant + 1; i < count; i++) {
         span_t text = lines[i].text;
         if (*text.ptr == '#' || *text.ptr == '\n' || *text.ptr == '\r') continue;
-        return _contains(text.ptr, text.len, "://");
+        while (text.len && (text.ptr[text.len - 1] == '\n' || text.ptr[text.len - 1] == '\r')) text.len--;
+        return _contains(text.ptr, text.len, "://") && _ends(text, ".m3u8");
     }
     return false;
 }
@@ -351,7 +352,7 @@ char *hls_keep_fast_variants(const char *playlist) {
     for (size_t i = 0; i < count; i++) {
         if (!lines[i].variant) continue;
         int quality = _quality(&lines[i]);
-        known &= quality >= 0 && _has_absolute_uri(lines, count, i);
+        known &= quality >= 0 && _is_fetchable(lines, count, i);
         if (quality > best) best = quality;
         if (_is_h264(&lines[i]) && quality > best_h264) best_h264 = quality;
     }

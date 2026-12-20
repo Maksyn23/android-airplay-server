@@ -19,7 +19,7 @@ interface RaopCallbackHandler {
     fun onDacpId(dacpId: String, activeRemote: String)
     fun onMirrorRunning(running: Boolean)
     // video (hls), distinct from mirroring and raop audio
-    // a video was accepted, its playlists are still being fetched; onVideoPlay follows
+    // once per accepted /play; onVideoPlay follows, seconds later if playlists are fetched first
     fun onVideoPending()
     fun onVideoPlay(location: String, startPositionSeconds: Float)
     fun onVideoScrub(positionSeconds: Float)

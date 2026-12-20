@@ -17,7 +17,7 @@
  };
  
  struct airplay_video_s {
-@@ -505,8 +508,10 @@
+@@ -510,8 +513,10 @@
                  stale = !item->endlist &&
                          time(NULL) - item->last_fetched >= MEDIA_PLAYLIST_REFRESH_SECS;
              }
@@ -29,7 +29,7 @@
                  *should_fetch = true;
                  *remote_uri = item->uri;
              }
-@@ -576,7 +581,7 @@
+@@ -581,7 +586,7 @@
          if (end == NULL) {
              return 1;
          }
@@ -38,7 +38,7 @@
          count++;
          ptr = strstr(end, url_prefix);
      }
-@@ -595,8 +600,8 @@
+@@ -600,8 +605,8 @@
          if (end == NULL) {
              return 0;
          }
@@ -49,7 +49,7 @@
  	    uri  = (char *) calloc(len + 1, sizeof(char));
          if (!uri) {
              printf("Memory allocation failure (uri)\n");
-@@ -641,6 +646,10 @@
+@@ -646,6 +651,10 @@
      char *first = fcup_response_data;
      char *new = new_master;
      char *last = strstr(first, uri_prefix);
@@ -94,7 +94,19 @@
              rate_value =  value;
              logger_log(raop->logger, LOGGER_DEBUG, "http_handler_rate: got rate = %.6f", rate_value);
          }
-@@ -205,6 +203,7 @@
+@@ -153,6 +151,11 @@
+     logger_log(raop->logger, LOGGER_INFO, "client HTTP request POST stop");
+ 
+     raop->video_play_conn = NULL;
++    /* a video whose playlists are still being fetched must not start after this */
++    airplay_video_t *airplay_video = raop->current_video < 0 ? NULL : raop->airplay_video[raop->current_video];
++    if (airplay_video && get_uri_prefix(airplay_video) && !get_initial_fetch_complete(airplay_video)) {
++        raop_destroy_airplay_video(raop, raop->current_video);
++    }
+     raop->callbacks.on_video_stop(raop->callbacks.cls);
+ }
+ 
+@@ -205,6 +208,7 @@
          if (!req_value_node || !PLIST_IS_ARRAY(req_value_node)) {	  
              logger_log(raop->logger, LOGGER_INFO, "POST /setProperty?selectedMediaArray"
                     " did not provide expected plist from client");
@@ -102,7 +114,7 @@
              goto post_error;
          }
  
-@@ -247,9 +246,6 @@
+@@ -247,9 +251,6 @@
              }
              if (language_code && language_name) {
                  break;
@@ -112,7 +124,7 @@
              }
          }
          plist_free (req_root_node);
-@@ -545,7 +541,9 @@
+@@ -545,7 +546,9 @@
          plist_t req_params_item_uuid_node = plist_dict_get_item(req_params_item_node, "uuid");
          char* remove_uuid = NULL;
          plist_get_string_val(req_params_item_uuid_node, &remove_uuid);
@@ -123,12 +135,10 @@
          int id  =  get_playlist_by_uuid(raop, remove_uuid);
          if (id == raop->current_video) {
              raop->current_video = -1;
-@@ -656,6 +654,17 @@
-     
-         if (logger_debug) {
+@@ -658,6 +661,17 @@
              logger_log(raop->logger, LOGGER_DEBUG, "begin FCUP Response data:\n%s\nend FCUP Response data", playlist);
-+        }
-+
+         }
+ 
 +        if (!get_uri_prefix(airplay_video) ||
 +            (!strstr(fcup_response_url, "/master.m3u8") && !get_num_media_uri(airplay_video))) {
 +            /* late response for a previous video: the current one is a direct url,
@@ -138,10 +148,12 @@
 +            plist_mem_free(type);
 +            plist_free(req_root_node);
 +            return;
-         }
- 
++        }
++
          char *ptr = strstr(fcup_response_url, "/master.m3u8");
-@@ -702,9 +711,13 @@
+         if (ptr) {
+             /* this is a master playlist */
+@@ -702,9 +716,13 @@
          int num_uri = get_num_media_uri(airplay_video);
          int uri_num = get_next_media_uri_id(airplay_video);
          if (uri_num <  num_uri) {
@@ -158,7 +170,7 @@
              set_next_media_uri_id(airplay_video, ++uri_num);
          } else if (!get_initial_fetch_complete(airplay_video)) {
              set_initial_fetch_complete(airplay_video);
-@@ -860,7 +873,9 @@
+@@ -860,7 +878,9 @@
  
      id = get_playlist_by_uuid(raop, playback_uuid);
  
@@ -169,7 +181,15 @@
          raop_destroy_airplay_video(raop, id);
          id = -1;
      }
-@@ -970,7 +985,12 @@
+@@ -880,6 +900,7 @@
+         float resume_pos = get_resume_position_seconds(airplay_video);
+         float start_pos = get_start_position_seconds(airplay_video);
+ 	//printf("========= %f ============call on_video_play===== %f ==========\n", start_pos, resume_pos);
++        raop->callbacks.on_video_pending(raop->callbacks.cls);
+         raop->callbacks.on_video_play(raop->callbacks.cls,
+                                       get_playback_location(airplay_video),
+                                       resume_pos > start_pos ? resume_pos : start_pos);
+@@ -970,10 +991,16 @@
          set_uri_prefix(airplay_video, uri_prefix, strlen(uri_prefix));
          free (uri_prefix);
          set_next_media_uri_id(airplay_video, 0);
@@ -183,6 +203,10 @@
      } else if (!strncmp(playback_location, "http://", strlen("http://")) ||
                 !strncmp(playback_location, "https://", strlen("https://"))) {
          set_playback_location(airplay_video, playback_location, strlen(playback_location));
++        raop->callbacks.on_video_pending(raop->callbacks.cls);
+         raop->callbacks.on_video_play(raop->callbacks.cls,
+                                       get_playback_location(airplay_video),
+                                       start_position_seconds);
 --- a/lib/httpd.c
 +++ b/lib/httpd.c
 @@ -21,6 +21,8 @@
@@ -373,7 +397,7 @@
      void  (*on_video_scrub) (void *cls, const float position);
      void  (*on_video_rate) (void *cls, const float rate);
      void  (*on_video_stop) (void *cls);
-+    /* a new video is accepted, its playlists are still being fetched */
++    /* a new video is accepted: once per /play, before any playlists are fetched and before on_video_play */
 +    void  (*on_video_pending)(void *cls);
      void  (*on_video_acquire_playback_info) (void *cls, playback_info_t *playback_video);
      float  (*on_video_playlist_remove) (void *cls);
