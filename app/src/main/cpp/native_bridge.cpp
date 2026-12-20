@@ -15,6 +15,7 @@ extern "C" {
 #include "pairing.h"
 #include "android_raop_callbacks.h"
 #include "android_dnssd_shim.h"
+#include "hls_audio.h"
 }
 
 #include "audio_engine.h"
@@ -125,6 +126,7 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeStart(
     if (!ctx || !ctx->raop) return -1;
 
     unsigned short port = (unsigned short)(requestedPort > 0 ? requestedPort : 7000);
+    android_callbacks_set_stopping(&ctx->cb_ctx, 0);
     int ret = raop_start_httpd(ctx->raop, &port);
     if (ret < 0) {
         LOGE("raop_start_httpd failed: %d", ret);
@@ -153,6 +155,7 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeStop(
     server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
     if (!ctx || !ctx->raop) return;
 
+    android_callbacks_set_stopping(&ctx->cb_ctx, 1);
     raop_stop_httpd(ctx->raop);
     LOGI("AirPlay server stopped");
 
@@ -347,11 +350,11 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeUpdatePlaybackInfo(
         JNIEnv *env, jobject thiz, jlong handle,
-        jfloat position, jfloat duration, jfloat rate, jboolean readyToPlay) {
+        jfloat position, jfloat duration, jfloat rate, jboolean readyToPlay, jboolean paused) {
 
     server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
     if (!ctx) return;
-    android_callbacks_update_playback_info(&ctx->cb_ctx, position, duration, rate, readyToPlay ? 1 : 0);
+    android_callbacks_update_playback_info(&ctx->cb_ctx, position, duration, rate, readyToPlay ? 1 : 0, paused ? 1 : 0);
 }
 
 extern "C"
@@ -417,4 +420,22 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeServerAudioDebug(
     jlong cap = env->GetDirectBufferCapacity(buf);
     if (!addr || cap <= 0) return JNI_FALSE;
     return audio_engine_get_debug(ctx->cb_ctx.audio_engine, addr, (size_t)cap) ? JNI_TRUE : JNI_FALSE;
+}
+
+/* byte arrays: rendition names may hold characters NewStringUTF can't represent */
+extern "C"
+JNIEXPORT jbyteArray JNICALL
+Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeKeepOriginalAudio(
+        JNIEnv *env, jobject thiz, jbyteArray playlist) {
+    jsize len = env->GetArrayLength(playlist);
+    std::unique_ptr<char[]> in(new char[len + 1]);
+    env->GetByteArrayRegion(playlist, 0, len, reinterpret_cast<jbyte *>(in.get()));
+    in[len] = '\0';
+    char *out = hls_keep_original_audio(in.get(), nullptr, nullptr);
+    if (!out) return playlist;
+    jsize out_len = static_cast<jsize>(strlen(out));
+    jbyteArray arr = env->NewByteArray(out_len);
+    if (arr) env->SetByteArrayRegion(arr, 0, out_len, reinterpret_cast<jbyte *>(out));
+    free(out);
+    return arr;
 }

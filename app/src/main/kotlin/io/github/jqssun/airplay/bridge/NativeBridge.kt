@@ -29,13 +29,15 @@ object NativeBridge {
     external fun nativeSetLang(handle: Long, lang: String)
     external fun nativeSetFeature(handle: Long, bit: Int, enabled: Boolean)
     external fun nativeUpdatePlaybackInfo(
-        handle: Long, position: Float, duration: Float, rate: Float, readyToPlay: Boolean
+        handle: Long, position: Float, duration: Float, rate: Float, readyToPlay: Boolean, paused: Boolean
     )
 
     external fun nativeGetRaopTxtRecords(handle: Long): Map<String, String>?
     external fun nativeGetAirplayTxtRecords(handle: Long): Map<String, String>?
     external fun nativeGetRaopServiceName(handle: Long): String?
     external fun nativeGetServerName(handle: Long): String?
+
+    external fun nativeKeepOriginalAudio(playlist: ByteArray): ByteArray
 
     external fun nativeSetDefaultStreamValues(sampleRate: Int, framesPerBurst: Int)
     external fun nativeServerAudioConfigure(handle: Long, cushionMs: Int, percentilePct: Int,

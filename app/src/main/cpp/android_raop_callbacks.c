@@ -15,11 +15,24 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
+/* threads that exit while attached leak their java peer and may abort the process */
+static pthread_key_t _detach_key;
+static pthread_once_t _detach_once = PTHREAD_ONCE_INIT;
+
+static void _detach(void *jvm) {
+    (*(JavaVM *)jvm)->DetachCurrentThread((JavaVM *)jvm);
+}
+
+static void _create_detach_key(void) {
+    pthread_key_create(&_detach_key, _detach);
+}
+
 static JNIEnv *_get_env(android_callback_ctx_t *ctx) {
     JNIEnv *env = NULL;
     int status = (*ctx->jvm)->GetEnv(ctx->jvm, (void **)&env, JNI_VERSION_1_6);
-    if (status == JNI_EDETACHED) {
-        (*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL);
+    if (status == JNI_EDETACHED && (*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL) == JNI_OK) {
+        pthread_once(&_detach_once, _create_detach_key);
+        pthread_setspecific(_detach_key, ctx->jvm);
     }
     /* Clear any pending exception from a previous callback on this thread,
        otherwise JNI calls like NewByteArray will fatally abort. */
@@ -47,6 +60,8 @@ void android_callbacks_init(android_callback_ctx_t *ctx, JNIEnv *env, jobject ca
     ctx->playback_duration = 0.0;
     ctx->playback_rate = 0.0f;
     ctx->playback_ready = 0;
+    ctx->playback_paused = 0;
+    ctx->stopping = 0;
 
     jclass cls = (*env)->GetObjectClass(env, callback_obj);
     ctx->on_video_data = (*env)->GetMethodID(env, cls, "onVideoData", "([BJZ)V");
@@ -87,16 +102,24 @@ void android_callbacks_destroy(android_callback_ctx_t *ctx, JNIEnv *env) {
 }
 
 void android_callbacks_update_playback_info(android_callback_ctx_t *ctx, double position,
-                                             double duration, float rate, int ready) {
+                                             double duration, float rate, int ready, int paused) {
     pthread_mutex_lock(&ctx->playback_info_lock);
     ctx->playback_position = position;
     ctx->playback_duration = duration;
     ctx->playback_rate = rate;
     ctx->playback_ready = ready;
+    ctx->playback_paused = paused;
     if (ready && !ctx->play_ready) {
         ctx->play_ready = 1;
         pthread_cond_signal(&ctx->play_ready_cond);
     }
+    pthread_mutex_unlock(&ctx->playback_info_lock);
+}
+
+void android_callbacks_set_stopping(android_callback_ctx_t *ctx, int stopping) {
+    pthread_mutex_lock(&ctx->playback_info_lock);
+    ctx->stopping = stopping;
+    pthread_cond_signal(&ctx->play_ready_cond);
     pthread_mutex_unlock(&ctx->playback_info_lock);
 }
 
@@ -126,9 +149,9 @@ static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data
     (*env)->DeleteLocalRef(env, arr);
 }
 
-static void _conn_init(void *cls) {
+/* a playback-info poll that still sees the previous video as finished would shut the session down */
+static void _clear_finished(void *cls) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
-    /* fires for every connection including the player's own hls fetches: clear only a stale sentinel */
     pthread_mutex_lock(&ctx->playback_info_lock);
     if (ctx->playback_duration == -1.0) {
         ctx->playback_position = 0.0;
@@ -137,6 +160,12 @@ static void _conn_init(void *cls) {
         ctx->playback_ready = 0;
     }
     pthread_mutex_unlock(&ctx->playback_info_lock);
+}
+
+static void _conn_init(void *cls) {
+    android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    /* fires for every connection including the player's own hls fetches: clears only a stale sentinel */
+    _clear_finished(cls);
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_conn_init);
@@ -206,9 +235,9 @@ static void _video_reset(void *cls, reset_type_t t) {
         _video_stop(cls);
     }
     if (t == RESET_TYPE_HLS_CONN_CLOSED) {
-        /* abandoned only if paused and ready: rate alone is also 0 while buffering */
+        /* abandoned only if paused and ready: must not end a video that is buffering */
         pthread_mutex_lock(&ctx->playback_info_lock);
-        int paused = ctx->playback_ready && ctx->playback_rate <= 0.0f;
+        int paused = ctx->playback_ready && ctx->playback_paused;
         pthread_mutex_unlock(&ctx->playback_info_lock);
         if (paused) {
             _video_stop(cls);
@@ -307,7 +336,7 @@ static void _video_play(void *cls, const char *location, const float start_posit
     pthread_mutex_lock(&ctx->playback_info_lock);
     ctx->play_ready = 0;
     pthread_mutex_unlock(&ctx->playback_info_lock);
-    android_callbacks_update_playback_info(ctx, start_position, 0.0, 0.0f, 0);
+    android_callbacks_update_playback_info(ctx, start_position, 0.0, 0.0f, 0, 0);
     JNIEnv *env = _get_env(ctx);
     if (!env || !location) return;
     jstring jloc = (*env)->NewStringUTF(env, location);
@@ -323,7 +352,7 @@ static void _video_wait_ready(void *cls) {
     clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += 10; // hold for max 10s
     pthread_mutex_lock(&ctx->playback_info_lock);
-    while (!ctx->play_ready) {
+    while (!ctx->play_ready && !ctx->stopping) {
         if (pthread_cond_timedwait(&ctx->play_ready_cond, &ctx->playback_info_lock, &ts) == ETIMEDOUT) break;
     }
     pthread_mutex_unlock(&ctx->playback_info_lock);
@@ -345,7 +374,7 @@ static void _video_rate(void *cls, const float rate) {
 
 static void _video_stop(void *cls) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
-    android_callbacks_update_playback_info(ctx, 0.0, -1.0, 0.0f, 0);
+    android_callbacks_update_playback_info(ctx, 0.0, -1.0, 0.0f, 0, 0);
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_stop);
@@ -419,6 +448,7 @@ void android_callbacks_fill(raop_callbacks_t *cbs, android_callback_ctx_t *ctx) 
     cbs->on_video_scrub = _video_scrub;
     cbs->on_video_rate = _video_rate;
     cbs->on_video_stop = _video_stop;
+    cbs->on_video_pending = _clear_finished;
     cbs->on_video_acquire_playback_info = _video_acquire_playback_info;
     cbs->on_video_playlist_remove = _video_playlist_remove;
     if (ctx->require_pin) {

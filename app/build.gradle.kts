@@ -11,7 +11,7 @@ val localProps = Properties().apply {
     rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use(::load)
 }
 
-val allAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+val allAbis = listOf("armeabi-v7a")
 
 android {
     namespace = "io.github.jqssun.airplay"
@@ -34,7 +34,7 @@ android {
         minSdk = 23
         targetSdk = 37
         versionCode = 36
-        versionName = "0.0.36"
+        versionName = "0.0.36-tv7"
 
         externalNativeBuild {
             cmake {
