@@ -3,14 +3,18 @@
 
   tv_settings.py check            validate settings.local.json and compare it with the TV
   tv_settings.py apply [--reboot] write it to the TV; the TV only reads it at boot
+
+After a reboot, smoke_test.py --play confirms that the TV really uses the proxy.
 """
 
 import argparse
 import sys
 
-from tvlib import Tv, bypasses_proxy, load_settings, proxy_errors
+from tvlib import AdbError, Tv, bypasses_proxy, load_settings, proxy_errors
 
 KEYS = ("global_http_proxy_host", "global_http_proxy_port", "global_http_proxy_exclusion_list")
+# a pac url wins over the static proxy, and the legacy setting can replace it at boot
+CONFLICTS = ("global_proxy_pac_url", "http_proxy")
 
 
 def desired(settings):
@@ -24,7 +28,9 @@ def desired(settings):
 
 def validate(settings):
     proxy = settings["proxy"]
-    problems = proxy_errors(proxy["host"], proxy["port"], proxy["exclusions"])
+    problems = proxy_errors(proxy.get("host"), proxy.get("port"), proxy.get("exclusions"))
+    if problems:
+        return problems
     for host in settings.get("via_proxy", []):
         if bypasses_proxy(host, proxy["exclusions"]):
             problems.append("%s must go through the proxy but an exclusion matches it" % host)
@@ -32,6 +38,41 @@ def validate(settings):
         if not bypasses_proxy(host, proxy["exclusions"]):
             problems.append("%s must go direct but no exclusion matches it" % host)
     return problems
+
+
+def tv_problems(tv, want):
+    """Differences from the wanted setting, and settings that would override it."""
+    diff = [k for k, v in want.items() if tv.setting(k) != v]
+    conflicts = ["%s=%s" % (k, v) for k, v in ((k, tv.setting(k)) for k in CONFLICTS) if v]
+    return diff, conflicts
+
+
+def apply(tv, want):
+    """Writes all keys or none: on any failure the original values are put back."""
+    original = {k: tv.setting(k) for k in want}
+    try:
+        for key, value in want.items():
+            if original[key] != value:
+                tv.put_setting(key, value)
+        wrong = [k for k, v in want.items() if tv.setting(k) != v]
+        if wrong:
+            raise AdbError("readback differs: " + ", ".join(wrong))
+    except Exception as error:
+        print("write failed (%s), restoring the previous values" % error)
+        try:
+            for key, value in original.items():
+                if value is None:
+                    tv.delete_setting(key)
+                else:
+                    tv.put_setting(key, value)
+            restored = all(tv.setting(k) == v for k, v in original.items())
+        except Exception as again:
+            restored = False
+            print("restore failed: %s" % again)
+        print("previous values restored" if restored else
+              "THE TV MAY HAVE A MIX OF OLD AND NEW VALUES: run check, do not reboot it")
+        return False
+    return True
 
 
 def main():
@@ -53,26 +94,28 @@ def main():
         print("TV %s is not reachable over adb" % settings["tv"])
         return 1
     want = desired(settings)
-    diff = {k: v for k, v in want.items() if tv.setting(k) != v}
+    try:
+        diff, conflicts = tv_problems(tv, want)
+    except AdbError as error:
+        print("could not read the TV: %s" % error)
+        return 1
     for key in KEYS:
         print("%-34s %s" % (key, "differs" if key in diff else "ok"))
+    for conflict in conflicts:
+        print("CONFLICT: %s overrides the static proxy; remove it first" % conflict)
     if args.action == "check":
-        return 1 if diff else 0
-
-    for key, value in diff.items():
-        tv.shell("settings put global %s '%s'" % (key, value))
-    still = [k for k, v in want.items() if tv.setting(k) != v]
-    if still:
-        print("could not write: " + ", ".join(still))
+        return 1 if diff or conflicts else 0
+    if conflicts:
         return 1
-    if diff and args.reboot:
-        print("rebooting the TV")
+    if diff and not apply(tv, want):
+        return 1
+    print("written" if diff else "nothing to change")
+    if args.reboot:
+        print("rebooting the TV; afterwards run smoke_test.py --play")
         # an open Miracast screen survives the reboot and takes the TV off the home wifi
         tv.shell("am force-stop screnmirroring.com; reboot", timeout=20)
     elif diff:
-        print("written; the TV applies the proxy setting only after a reboot (--reboot)")
-    else:
-        print("nothing to change")
+        print("the TV applies the proxy setting only after a reboot (--reboot)")
     return 0
 
 

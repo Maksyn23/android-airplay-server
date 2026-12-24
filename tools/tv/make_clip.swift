@@ -21,7 +21,9 @@ let v = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: 
 let ad = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: v, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
   kCVPixelBufferWidthKey as String: W, kCVPixelBufferHeightKey as String: H])
 let a = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100, AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 128000])
-w.add(v); w.add(a); w.startWriting(); w.startSession(atSourceTime: .zero)
+func fail(_ why: String) -> Never { FileHandle.standardError.write((why + "\n").data(using: .utf8)!); exit(1) }
+func wait(_ input: AVAssetWriterInput) { let end = Date().addingTimeInterval(10); while !input.isReadyForMoreMediaData { if Date() > end || w.status == .failed { fail("writer stalled: \(String(describing: w.error))") }; usleep(300) } }
+w.add(v); w.add(a); guard w.startWriting() else { fail("cannot start: \(String(describing: w.error))") }; w.startSession(atSourceTime: .zero)
 var asbd = AudioStreamBasicDescription(mSampleRate: 44100, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
   mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0)
 var fd: CMAudioFormatDescription?
@@ -35,14 +37,15 @@ func silence(_ k: Int) -> CMSampleBuffer {
 }
 var noise = [UInt8](repeating: 0, count: 8_000_000); for q in 0..<noise.count { noise[q] = UInt8.random(in: 60...110) }
 for f in 0..<3600 {
-  while !a.isReadyForMoreMediaData { usleep(300) }
-  a.append(silence(f))
-  while !v.isReadyForMoreMediaData { usleep(300) }
+  wait(a)
+  guard a.append(silence(f)) else { fail("audio append failed: \(String(describing: w.error))") }
+  wait(v)
   var pb: CVPixelBuffer?; CVPixelBufferPoolCreatePixelBuffer(nil, ad.pixelBufferPool!, &pb); CVPixelBufferLockBaseAddress(pb!, [])
   let p = CVPixelBufferGetBaseAddress(pb!)!, bpr = CVPixelBufferGetBytesPerRow(pb!)
   memset(p, 60, bpr * H); memset(p + bpr * ((f * 4) % 1050), 200, bpr * 20)
   for y in 100..<500 { noise.withUnsafeBytes { _ = memcpy(p + bpr * y + 800, $0.baseAddress! + (y * 2000 + f * 64) % 7_000_000, 1200) } }
-  CVPixelBufferUnlockBaseAddress(pb!, []); ad.append(pb!, withPresentationTime: CMTime(value: Int64(f), timescale: 60))
+  CVPixelBufferUnlockBaseAddress(pb!, []); guard ad.append(pb!, withPresentationTime: CMTime(value: Int64(f), timescale: 60)) else { fail("video append failed: \(String(describing: w.error))") }
 }
 v.markAsFinished(); a.markAsFinished(); let sem = DispatchSemaphore(value: 0); w.finishWriting { sem.signal() }; sem.wait()
+if w.status != .completed || out.n == 0 { fail("writing failed: \(String(describing: w.error))") }
 try! (out.list + "#EXT-X-ENDLIST\n").write(toFile: dir + "/v.m3u8", atomically: true, encoding: .utf8); print(out.n, "segments, status", w.status.rawValue)

@@ -3,7 +3,7 @@ youtube_app.py <tv ip> <clip dir> <seconds> [fail] [real]   real: 18 playlists, 
 fail: the reverse connection is missing at first, then /play is retried"""
 import functools, http.server, plistlib, re, socket, sys, threading, time, uuid
 TV = (sys.argv[1], 7000); clip, secs = sys.argv[2], int(sys.argv[3]); fail = 'fail' in sys.argv
-sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__))); from tvlib import lan_ip; ip = lan_ip(TV[0])
+sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__))); from tvlib import lan_ip, lan_socket; ip = lan_ip(TV[0]); DEADLINE = time.time() + secs + 90
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
 srv = http.server.ThreadingHTTPServer((ip, 8899), functools.partial(H, directory=clip)); threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -23,23 +23,32 @@ if 'real' in sys.argv:
         (518, 'vp09.00.21.08', '640x360', '234'), (767, 'vp09.00.30.08', '854x480', '234'), (2490, 'vp09.00.40.08', '1920x1080', '234'), (8420, 'vp09.00.50.08', '2560x1440', '234')]))
 MEDIA = re.sub(r'(?m)^(s\d+\.m4s)', rf'http://{ip}:8899/\1', open(clip + '/v.m3u8').read()).replace('URI="init', f'URI="http://{ip}:8899/init')
 def reverse():
-    s = socket.create_connection(TV, 5); s.settimeout(4)
+    s = lan_socket(TV[0], TV[1]); s.settimeout(4)
     s.sendall(f'POST /reverse HTTP/1.1\r\nUpgrade: PTTH/1.0\r\nConnection: Upgrade\r\nX-Apple-Purpose: event\r\nX-Apple-Session-ID: {sid}\r\nContent-Length: 0\r\n\r\n'.encode()); s.recv(300); return s
-c = socket.create_connection(TV, 5); c.settimeout(20)
+c = lan_socket(TV[0], TV[1]); c.settimeout(20)
 def req(m, p, o=None):
     b = plistlib.dumps(o, fmt=plistlib.FMT_BINARY) if o else b''
     c.sendall(f'{m} {p} HTTP/1.1\r\nX-Apple-Session-ID: {sid}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {len(b)}\r\n\r\n'.encode() + b)
     d = b''
-    while b'\r\n\r\n' not in d: d += c.recv(65536)
+    while b'\r\n\r\n' not in d:
+        k = c.recv(65536)
+        if not k or time.time() > DEADLINE: raise ConnectionError('receiver closed or deadline')
+        d += k
     h, r = d.split(b'\r\n\r\n', 1); n = int((re.search(rb'(?i)content-length: *(\d+)', h) or [0, 0])[1])
-    while len(r) < n: r += c.recv(65536)
+    while len(r) < n:
+        k = c.recv(65536)
+        if not k: raise ConnectionError('receiver closed')
+        r += k
     return h.split(b'\r\n')[0].decode(), r.decode(errors='replace')
 play = lambda: req('POST', '/play', {'uuid': vid, 'Content-Location': 'mlhls://localhost/master.m3u8', 'Start-Position-Seconds': 0.0, 'clientProcName': 'YouTube'})[0]
 if fail: print('play without reverse connection:', play())
 ev = reverse(); t0 = time.time(); print('play:', play()); buf = b''; asked = 0
 try:
     while True:
-        while b'</plist>' not in buf: buf += ev.recv(65536)
+        while b'</plist>' not in buf:
+            k = ev.recv(65536)
+            if not k or time.time() > DEADLINE: raise ConnectionError('reverse connection closed or deadline')
+            buf += k
         x, buf = buf.split(b'</plist>', 1); r = plistlib.loads(x[x.index(b'<?xml'):] + b'</plist>')['request']; u = r['FCUP_Response_URL']
         ev.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n'); asked += 1; 'real' in sys.argv or print('TV asks', u); 'real' in sys.argv and time.sleep(0.43)
         req('POST', '/action', {'type': 'unhandledURLResponse', 'params': {'FCUP_Response_StatusCode': 200, 'FCUP_Response_RequestID': r['FCUP_Response_RequestID'], 'FCUP_Response_URL': u, 'FCUP_Response_Data': (MASTER if 'master' in u else MEDIA).encode()}})
