@@ -10,3 +10,6 @@
 .cxx/
 
 *.jks
+# tools/tv: the local network of the receiver TV
+/tools/tv/settings.local.json
+__pycache__/
