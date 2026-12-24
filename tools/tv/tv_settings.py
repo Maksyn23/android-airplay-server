@@ -10,7 +10,7 @@ After a reboot, smoke_test.py --play confirms that the TV really uses the proxy.
 import argparse
 import sys
 
-from tvlib import AdbError, Tv, bypasses_proxy, load_settings, proxy_errors
+from tvlib import REQUIRED_VIA_PROXY, AdbError, Tv, bypasses_proxy, load_settings, proxy_errors
 
 KEYS = ("global_http_proxy_host", "global_http_proxy_port", "global_http_proxy_exclusion_list")
 # a pac url wins over the static proxy, and the legacy setting can replace it at boot
@@ -31,7 +31,7 @@ def validate(settings):
     problems = proxy_errors(proxy.get("host"), proxy.get("port"), proxy.get("exclusions"))
     if problems:
         return problems
-    for host in settings.get("via_proxy", []):
+    for host in list(REQUIRED_VIA_PROXY) + settings.get("via_proxy", []):
         if bypasses_proxy(host, proxy["exclusions"]):
             problems.append("%s must go through the proxy but an exclusion matches it" % host)
     for host in settings.get("direct", []):
@@ -49,7 +49,7 @@ def tv_problems(tv, want):
 
 def apply(tv, want):
     """Writes all keys or none: on any failure the original values are put back."""
-    original = {k: tv.setting(k) for k in want}
+    original = {k: tv.setting(k) for k in want}  # raises before anything is written
     try:
         for key, value in want.items():
             if original[key] != value:
@@ -57,22 +57,25 @@ def apply(tv, want):
         wrong = [k for k, v in want.items() if tv.setting(k) != v]
         if wrong:
             raise AdbError("readback differs: " + ", ".join(wrong))
-    except Exception as error:
-        print("write failed (%s), restoring the previous values" % error)
+        return True
+    except BaseException as error:  # Ctrl-C too
+        print("write failed (%r), restoring the previous values" % error)
+    failed = []
+    for key, value in original.items():
         try:
-            for key, value in original.items():
-                if value is None:
-                    tv.delete_setting(key)
-                else:
-                    tv.put_setting(key, value)
-            restored = all(tv.setting(k) == v for k, v in original.items())
-        except Exception as again:
-            restored = False
-            print("restore failed: %s" % again)
-        print("previous values restored" if restored else
-              "THE TV MAY HAVE A MIX OF OLD AND NEW VALUES: run check, do not reboot it")
-        return False
-    return True
+            if value is None:
+                tv.delete_setting(key)
+            else:
+                tv.put_setting(key, value)
+        except BaseException as again:
+            failed.append("%s (%r)" % (key, again))
+    try:
+        restored = not failed and all(tv.setting(k) == v for k, v in original.items())
+    except BaseException:
+        restored = False
+    print("previous values restored" if restored else
+          "THE TV MAY HAVE A MIX OF OLD AND NEW VALUES (%s): run check, do not reboot it" % ", ".join(failed))
+    return False
 
 
 def main():

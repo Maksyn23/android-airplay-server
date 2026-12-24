@@ -14,8 +14,29 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _HOST = r"[a-zA-Z0-9]+(\-[a-zA-Z0-9]+)*(\.[a-zA-Z0-9]+(\-[a-zA-Z0-9]+)*)*"
 _EXCL = r"[a-zA-Z0-9*]+(\-[a-zA-Z0-9*]+)*(\.[a-zA-Z0-9*]+(\-[a-zA-Z0-9*]+)*)*"
 _PACKAGE = r"[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+"
-# java.net.ProxySelector on API 24 always adds these to http.nonProxyHosts
-DEFAULT_EXCLUSIONS = ("localhost", "127.*")
+# java.net.ProxySelector on API 24 appends these to a non-empty http.nonProxyHosts
+DEFAULT_EXCLUSIONS = ("localhost", "127.*", "[::1]", "0.0.0.0", "[::0]")
+# YouTube must use the proxy whatever settings.local.json lists
+REQUIRED_VIA_PROXY = ("www.youtube.com", "youtubei.googleapis.com", "rr1---sn-abcdefgh.googlevideo.com", "i.ytimg.com")
+
+
+def _rule(item):
+    """RegexpPool key of an exclusion: exact and trailing-star rules share the prefix node."""
+    item = item.lower()
+    if item.startswith("*"):
+        return ("suffix", item[1:])
+    return ("prefix", item[:-1] if item.endswith("*") else item)
+
+
+def effective_exclusions(exclusions):
+    """The rules the TV really loads: defaults appended, loading stops at the first duplicate."""
+    loaded, keys = [], set()
+    for item in (list(exclusions) + list(DEFAULT_EXCLUSIONS)) if exclusions else []:
+        if _rule(item) in keys:
+            break
+        keys.add(_rule(item))
+        loaded.append(item.lower())
+    return loaded
 
 
 def proxy_errors(host, port, exclusions):
@@ -27,31 +48,33 @@ def proxy_errors(host, port, exclusions):
         errors.append("proxy port %r must be a number from 1 to 65535" % (port,))
     if not isinstance(exclusions, list) or not all(isinstance(x, str) for x in exclusions):
         return errors + ["exclusions must be a list of strings"]
-    seen = set()
+    seen = {}
     for item in exclusions:
         if not re.fullmatch(_EXCL, item):
             errors.append("exclusion %r is rejected by Android 7 (letters, digits, *, single - and . only)" % item)
         elif "*" in item.strip("*") or item.count("*") > 1 or item == "*":
             # RegexpPool only knows a leading or a trailing star
             errors.append("exclusion %r: Android 7 supports one * at the start or the end only" % item)
-        if item.lower() in seen:
-            # RegexpPool stops loading the list at a duplicate
-            errors.append("exclusion %r appears twice: Android 7 ignores the rest of the list" % item)
-        seen.add(item.lower())
+        key = _rule(item)
+        if key in seen:
+            # RegexpPool stops loading the list there
+            errors.append("exclusion %r collides with %r: Android 7 ignores the rest of the list" % (item, seen[key]))
+        seen.setdefault(key, item)
     return errors
 
 
 def bypasses_proxy(host, exclusions):
     """Whether a request to host goes direct, as the TV's ProxySelector decides (API 24 RegexpPool)."""
     host = host.lower()
-    for item in list(DEFAULT_EXCLUSIONS) + [x.lower() for x in exclusions]:
-        if item.startswith("*"):
-            if host.endswith(item[1:]):
+    for item in effective_exclusions(exclusions):
+        kind, text = _rule(item)
+        if kind == "suffix":
+            if host.endswith(text) and len(host) > len(text):
                 return True
         elif item.endswith("*"):
-            if host.startswith(item[:-1]):
+            if host.startswith(text):
                 return True
-        elif host == item:
+        elif host == text:
             return True
     return False
 
@@ -120,20 +143,24 @@ class Tv:
         self.address = address
 
     def connect(self):
+        ip = self.address.split(":")[0]
+        route = subprocess.run(["route", "-n", "get", ip], capture_output=True, text=True).stdout
+        if "interface: utun" in route:
+            print("note: a VPN routes %s through a tunnel; adb may fail although the TV is fine" % ip)
         out = subprocess.run(["adb", "connect", self.address], capture_output=True, text=True, timeout=20).stdout
         return "connected" in out
 
-    def shell(self, command, timeout=60):
-        """Output of a command on the TV; AdbError if adb itself fails."""
+    def shell(self, command, timeout=60, strict=False):
+        """Output of a command on the TV; AdbError if adb fails, or with strict if anything went to stderr."""
         result = subprocess.run(["adb", "-s", self.address, "shell", command], capture_output=True, text=True,
                                 timeout=timeout, stdin=subprocess.DEVNULL)
-        if result.returncode != 0 and not result.stdout:
+        if (result.returncode != 0 and not result.stdout) or (strict and result.stderr.strip()):
             raise AdbError(result.stderr.strip() or "adb exited with %d" % result.returncode)
         return result.stdout.replace("\r\n", "\n")
 
     def setting(self, name):
         """Exact stored value: only adb's line end is removed, so stray spaces stay visible."""
-        out = self.shell("settings get global %s && echo __ok" % shlex.quote(name))
+        out = self.shell("settings get global %s && echo __ok" % shlex.quote(name), strict=True)
         if not out.endswith("__ok\n"):
             raise AdbError("could not read %s" % name)
         value = out[:-len("__ok\n")]
@@ -141,11 +168,11 @@ class Tv:
         return None if value == "null" else value
 
     def put_setting(self, name, value):
-        out = self.shell("settings put global %s %s && echo __ok" % (shlex.quote(name), shlex.quote(value)))
+        out = self.shell("settings put global %s %s && echo __ok" % (shlex.quote(name), shlex.quote(value)), strict=True)
         if "__ok" not in out:
             raise AdbError("could not write %s" % name)
 
     def delete_setting(self, name):
-        out = self.shell("settings delete global %s && echo __ok" % shlex.quote(name))
+        out = self.shell("settings delete global %s && echo __ok" % shlex.quote(name), strict=True)
         if "__ok" not in out:
             raise AdbError("could not delete %s" % name)

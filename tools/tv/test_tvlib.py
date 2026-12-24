@@ -33,8 +33,16 @@ class ProxyRules(unittest.TestCase):
             self.assertTrue(bypasses_proxy(host, EXCLUSIONS), host)
 
     def test_android_defaults(self):
-        self.assertTrue(bypasses_proxy("localhost", []))
+        self.assertFalse(bypasses_proxy("localhost", []))  # an empty list adds no defaults
         self.assertTrue(bypasses_proxy("127.0.0.5", ["*.ru"]))
+        self.assertFalse(bypasses_proxy("127.0.0.5", ["localhost"]))  # duplicate default stops the rest
+
+    def test_shared_prefix_node(self):
+        self.assertTrue(proxy_errors("h", 1, ["foo", "foo*", "*.local"]))
+
+    def test_suffix_needs_a_character_before(self):
+        self.assertFalse(bypasses_proxy("youtube.com", ["*youtube.com"]))
+        self.assertTrue(bypasses_proxy("m.youtube.com", ["*youtube.com"]))
 
     def test_star_is_prefix_or_suffix_only(self):
         self.assertFalse(bypasses_proxy("example.com", ["example.co"]))

@@ -21,7 +21,7 @@ import tempfile
 import time
 import uuid
 
-from tvlib import AdbError, HERE, Tv, bypasses_proxy, lan_interface, lan_socket, load_settings
+from tvlib import REQUIRED_VIA_PROXY, AdbError, HERE, Tv, bypasses_proxy, lan_interface, lan_socket, load_settings
 from tv_settings import desired, tv_problems, validate
 
 HTTPS_STREAM = "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/bipbop_4x3_variant.m3u8"
@@ -105,8 +105,13 @@ def mdns_answers(tv_ip, name):
 def proxy_ports(tv, proxy):
     """Local ports of the TV's connections to the proxy, as netstat lists them."""
     out = tv.shell("netstat -tn")
-    target = "%s:%d" % (proxy["host"], proxy["port"])
-    return {line.split()[3] for line in out.splitlines() if len(line.split()) > 4 and line.split()[4] == target}
+    target = "%s:%d" % (socket.gethostbyname(proxy["host"]), proxy["port"])
+    ports = set()
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) > 5 and f[4].replace("::ffff:", "") == target and f[5] == "ESTABLISHED":
+            ports.add(f[3])
+    return ports
 
 
 def ensure_clip():
@@ -182,7 +187,7 @@ def main():
     report("proxy reaches YouTube (from this Mac)", curl.returncode == 0 and curl.stdout == "204",
            "HTTP %s, curl exit %d" % (curl.stdout, curl.returncode))
 
-    wrong = [h for h in settings.get("via_proxy", []) if bypasses_proxy(h, proxy["exclusions"])]
+    wrong = [h for h in list(REQUIRED_VIA_PROXY) + settings.get("via_proxy", []) if bypasses_proxy(h, proxy["exclusions"])]
     wrong += [h for h in settings.get("direct", []) if not bypasses_proxy(h, proxy["exclusions"])]
     report("proxy/direct split as configured", not wrong, ", ".join(wrong))
 
@@ -191,6 +196,7 @@ def main():
         print("SKIP  playback checks - run with --play when the TV is free")
         complete = False
     else:
+        ensure_clip()  # before the idle check: building it can take a while
         blocker = None if args.force else playback_blocker(tv)
         if blocker:
             print("SKIP  playback checks - " + blocker + " (--force to run anyway)")
@@ -205,16 +211,23 @@ def main():
             report("HTTPS stream on the TV plays", bool(started) and position > 1, "position %.1f s" % position)
             report("the TV uses the proxy", bool(seen), "%d connection(s) to the proxy during playback" % len(seen))
 
-            ensure_clip()
-            mark = tv.shell("date +'%m-%d %H:%M:%S.000'").strip()
-            out = subprocess.run([sys.executable, os.path.join(HERE, "youtube_app.py"), tv_ip, CLIP, "8", "real"],
-                                 capture_output=True, text=True, timeout=120).stdout
-            log = tv.shell("logcat -d -v brief -T '%s' AirPlayNative:I '*:S'" % mark)
-            m = re.search(r"picture after ([\d.]+) s", out)
-            report("YouTube-app start (local clip) plays", bool(m), "picture after %s s" % (m.group(1) if m else "-"))
-            kept = re.findall(r'hls audio: KEEP .*', log)
-            report("YouTube-app start keeps the original audio",
-                   bool(kept) and all("original" in k and "dubbed" not in k for k in kept), "; ".join(set(kept)))
+            blocker = None if args.force else playback_blocker(tv)
+            if blocker:
+                print("SKIP  YouTube-app start - " + blocker)
+                complete = False
+                mark = None
+            else:
+                mark = tv.shell("date +'%m-%d %H:%M:%S.000'").strip()
+            if mark:
+                sender = subprocess.run([sys.executable, os.path.join(HERE, "youtube_app.py"), tv_ip, CLIP, "8", "real"],
+                                        capture_output=True, text=True, timeout=120)
+                log = tv.shell("logcat -d -v brief -T '%s' AirPlayNative:I '*:S'" % mark)
+                m = re.search(r"picture after ([\d.]+) s", sender.stdout)
+                report("YouTube-app start (local clip) plays", bool(m) and sender.returncode == 0,
+                       "picture after %s s, sender exit %d" % (m.group(1) if m else "-", sender.returncode))
+                kept = re.findall(r"hls audio: KEEP .*", log)
+                report("YouTube-app start keeps the original audio",
+                       bool(kept) and all("original" in k and "dubbed" not in k for k in kept), "; ".join(set(kept)))
 
     try:
         crashes = tv.shell("logcat -b crash -d -v brief -T '%s'" % start)
