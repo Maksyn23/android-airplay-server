@@ -12,19 +12,22 @@ unless --force. Exit status: 0 all passed, 1 something failed, 2 passed but play
 import argparse
 import os
 import re
+import shlex
 import shutil
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
-from tvlib import REQUIRED_VIA_PROXY, AdbError, HERE, Tv, bypasses_proxy, lan_interface, lan_socket, load_settings
+from tvlib import REQUIRED_DIRECT, REQUIRED_VIA_PROXY, AdbError, HERE, Tv, bypasses_proxy, lan_interface, lan_socket, load_settings, tcp_table
 from tv_settings import desired, tv_problems, validate
 
-HTTPS_STREAM = "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/bipbop_4x3_variant.m3u8"
+# on a host that must use the proxy (REQUIRED_VIA_PROXY), and not named master.m3u8 (that is the youtube-app path)
+HTTPS_STREAM = "https://storage.googleapis.com/shaka-demo-assets/angel-one-hls/hls.m3u8"
 CLIP = os.path.join(os.path.expanduser("~"), "Library", "Caches", "airplay-smoke-clip")
 IDLE_ACTIVITIES = ("me.efesser.flauncher", "com.google.android.leanbacklauncher", "io.github.jqssun.airplay")
 
@@ -53,7 +56,7 @@ def recv_reply(s):
     return rest.decode(errors="replace")
 
 
-def airplay_play(tv_ip, url, seconds, during=None):
+def airplay_play(tv_ip, url, seconds, may_stop=lambda: True):
     """Starts url like a sender, polls for seconds; returns the last reported position."""
     session = str(uuid.uuid4()).upper()
     s = lan_socket(tv_ip, 7000, timeout=25)
@@ -71,10 +74,10 @@ def airplay_play(tv_ip, url, seconds, during=None):
         while time.time() < end:
             m = re.search(r"<key>position</key>\s*<real>([^<]*)", request("GET", "/playback-info"))
             position = float(m.group(1)) if m else position
-            if during:
-                during()
             time.sleep(1)
-        request("POST", "/stop")
+        # /stop stops whatever video is current, also another sender's
+        if may_stop():
+            request("POST", "/stop")
     finally:
         s.close()
     return position
@@ -102,16 +105,34 @@ def mdns_answers(tv_ip, name):
     return False
 
 
-def proxy_ports(tv, proxy):
-    """Local ports of the TV's connections to the proxy, as netstat lists them."""
-    out = tv.shell("netstat -tn")
-    target = "%s:%d" % (socket.gethostbyname(proxy["host"]), proxy["port"])
-    ports = set()
-    for line in out.splitlines():
-        f = line.split()
-        if len(f) > 5 and f[4].replace("::ffff:", "") == target and f[5] == "ESTABLISHED":
-            ports.add(f[3])
-    return ports
+class ProxyWatch:
+    """Samples the TV's connections to the proxy from before /play until the end of playback."""
+
+    CONNECTED = ("ESTABLISHED", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE_WAIT", "LAST_ACK", "CLOSING")
+
+    def __init__(self, tv, proxy):
+        self.tv, self.target = tv, "%s:%d" % (proxy["host"], proxy["port"])
+        self.before = {l for l, r, s in tcp_table(tv) if r == self.target}
+        self.used, self.stop, self.errors = set(), threading.Event(), 0
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                for local, remote, state in tcp_table(self.tv):
+                    # in use now, or opened during playback and since closed
+                    if remote == self.target and (state == "ESTABLISHED" or
+                                                  (local not in self.before and state in self.CONNECTED)):
+                        self.used.add(local)
+            except Exception:
+                self.errors += 1
+            time.sleep(0.2)
+
+    def finish(self):
+        self.stop.set()
+        self.thread.join(10)
+        return self.used
 
 
 def ensure_clip():
@@ -132,13 +153,35 @@ def ensure_clip():
     os.rename(out, CLIP)
 
 
-def playback_blocker(tv):
+def foreign_senders(tv, me):
+    """AirPlay connections to the receiver from anyone but this machine and the TV itself."""
+    return [r for l, r, s in tcp_table(tv)
+            if l.endswith(":7000") and s == "ESTABLISHED" and r.split(":")[0] not in (me, "127.0.0.1")]
+
+
+def rendered_frames(tv):
+    """Frames the receiver's video surface put on screen in the last ~2 s (SurfaceFlinger history)."""
+    try:
+        layers = tv.shell("dumpsys SurfaceFlinger --list")
+        name = next(l.strip() for l in layers.splitlines() if l.startswith("SurfaceView") and "airplay" in l)
+        out = tv.shell("dumpsys SurfaceFlinger --latency %s" % shlex.quote(name))
+    except (StopIteration, AdbError):
+        return 0
+    times = [int(f[1]) for f in (l.split() for l in out.splitlines()[1:]) if len(f) == 3 and 0 < int(f[1]) < 1 << 62]
+    return len([t for t in times if t > max(times) - 2_000_000_000]) if times else 0
+
+
+def playback_blocker(tv, me):
     """Why playing now could disturb someone; None if the TV is idle."""
     if "mWakefulness=Awake" not in tv.shell("dumpsys power | grep -m1 mWakefulness="):
         return "the TV screen is off"
-    busy = tv.shell("netstat -tn | grep -c ':7000 .*ESTAB'").strip()
-    if busy != "0":
-        return "%s AirPlay sender connection(s) open" % (busy or "unknown")
+    try:
+        busy = len([1 for l, r, s in tcp_table(tv)
+                    if l.endswith(":7000") and s == "ESTABLISHED" and not r.startswith("127.0.0.1:")])
+    except AdbError as error:
+        return "could not tell whether a sender is connected (%s)" % error
+    if busy:
+        return "%d AirPlay sender connection(s) open" % busy
     front = tv.shell("dumpsys activity activities | grep -m1 mResumedActivity")
     if not any(a in front for a in IDLE_ACTIVITIES):
         return "something else is on screen: " + (front.split(" u0 ")[-1].split()[0] if " u0 " in front else "unknown")
@@ -155,7 +198,7 @@ def main():
     proxy = settings["proxy"]
     package = settings["receiver_package"]
     name = settings.get("receiver_name", "")
-    iface, _ = lan_interface(tv_ip)
+    iface, me = lan_interface(tv_ip)
 
     problems = validate(settings)
     report("proxy settings valid for Android 7", not problems, "; ".join(problems))
@@ -188,7 +231,7 @@ def main():
            "HTTP %s, curl exit %d" % (curl.stdout, curl.returncode))
 
     wrong = [h for h in list(REQUIRED_VIA_PROXY) + settings.get("via_proxy", []) if bypasses_proxy(h, proxy["exclusions"])]
-    wrong += [h for h in settings.get("direct", []) if not bypasses_proxy(h, proxy["exclusions"])]
+    wrong += [h for h in list(REQUIRED_DIRECT) + settings.get("direct", []) if not bypasses_proxy(h, proxy["exclusions"])]
     report("proxy/direct split as configured", not wrong, ", ".join(wrong))
 
     complete = True
@@ -197,21 +240,21 @@ def main():
         complete = False
     else:
         ensure_clip()  # before the idle check: building it can take a while
-        blocker = None if args.force else playback_blocker(tv)
+        blocker = None if args.force else playback_blocker(tv, me)
         if blocker:
             print("SKIP  playback checks - " + blocker + " (--force to run anyway)")
             complete = False
         else:
-            # the player may reuse open connections, so count all of them: with the proxy dropped
-            # (24.12.2026) the TV has none at all
-            seen = set()
-            position = airplay_play(tv_ip, HTTPS_STREAM, 12, lambda: seen.update(proxy_ports(tv, proxy)))
+            # with the proxy dropped (24.12.2026) the TV opens none at all
+            watch = ProxyWatch(tv, proxy)
+            position = airplay_play(tv_ip, HTTPS_STREAM, 12, lambda: not foreign_senders(tv, me))
+            seen = watch.finish()
             log = tv.shell("logcat -d -v brief -T '%s' AirPlayVideoPlayer:I '*:S'" % start)
             started = re.search(r"video \d+x\d+", log)
             report("HTTPS stream on the TV plays", bool(started) and position > 1, "position %.1f s" % position)
             report("the TV uses the proxy", bool(seen), "%d connection(s) to the proxy during playback" % len(seen))
 
-            blocker = None if args.force else playback_blocker(tv)
+            blocker = None if args.force else playback_blocker(tv, me)
             if blocker:
                 print("SKIP  YouTube-app start - " + blocker)
                 complete = False
@@ -219,12 +262,18 @@ def main():
             else:
                 mark = tv.shell("date +'%m-%d %H:%M:%S.000'").strip()
             if mark:
-                sender = subprocess.run([sys.executable, os.path.join(HERE, "youtube_app.py"), tv_ip, CLIP, "8", "real"],
-                                        capture_output=True, text=True, timeout=120)
+                frames = []
+                sampler = threading.Thread(target=lambda: (time.sleep(9), frames.append(rendered_frames(tv))), daemon=True)
+                sampler.start()
+                sender = subprocess.run([sys.executable, os.path.join(HERE, "youtube_app.py"), tv_ip, CLIP, "8", "real",
+                                         "adb=" + settings["tv"]], capture_output=True, text=True, timeout=120)
+                sampler.join(30)
                 log = tv.shell("logcat -d -v brief -T '%s' AirPlayNative:I '*:S'" % mark)
                 m = re.search(r"picture after ([\d.]+) s", sender.stdout)
-                report("YouTube-app start (local clip) plays", bool(m) and sender.returncode == 0,
-                       "picture after %s s, sender exit %d" % (m.group(1) if m else "-", sender.returncode))
+                shown = frames[0] if frames else 0
+                report("YouTube-app start (local clip) shows a picture", bool(m) and sender.returncode == 0 and shown > 30,
+                       "started after %s s, %d frames on screen in 2 s, sender exit %d"
+                       % (m.group(1) if m else "-", shown, sender.returncode))
                 kept = re.findall(r"hls audio: KEEP .*", log)
                 report("YouTube-app start keeps the original audio",
                        bool(kept) and all("original" in k and "dubbed" not in k for k in kept), "; ".join(set(kept)))

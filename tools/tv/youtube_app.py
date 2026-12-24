@@ -61,4 +61,15 @@ while time.time() - t < secs:
     if started is None and pos > 0.05: started = time.time() - t0 - pos
     time.sleep(0.25)
 print('playlists asked:', asked, '| picture after %.1f s' % started if started else '| no picture')
-print('position', (re.search(r'<key>position</key>\s*<real>([^<]*)', p) or [0, '-'])[1]); req('POST', '/stop')
+print('position', (re.search(r'<key>position</key>\s*<real>([^<]*)', p) or [0, '-'])[1])
+# /stop stops whatever video is current: not if another sender took over meanwhile
+adb = [x[4:] for x in sys.argv if x.startswith('adb=')]
+others = 0
+if adb:
+    from tvlib import Tv, tcp_table
+    try:
+        others = len([r for l, r, s in tcp_table(Tv(adb[0])) if l.endswith(':7000') and s == 'ESTABLISHED'
+                      and r.split(':')[0] not in (ip, '127.0.0.1')])
+    except Exception:
+        others = 1  # cannot tell: do not risk stopping someone else's video
+if not others: req('POST', '/stop')

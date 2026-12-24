@@ -15,16 +15,16 @@ class ProxyRules(unittest.TestCase):
 
     def test_other_rejected_items(self):
         for item in ["", "a..b", "-a", "a b", "*.рф", "a_b", "*", "cdn*.example.com", "*a*", "a*b"]:
-            self.assertTrue(proxy_errors("h", 1, [item]), item)
+            self.assertTrue(proxy_errors("10.0.0.1", 1, [item]), item)
 
     def test_duplicates_stop_the_list(self):
-        self.assertTrue(proxy_errors("h", 1, ["a", "A", "*.ru"]))
+        self.assertTrue(proxy_errors("10.0.0.1", 1, ["a", "A", "*.ru"]))
 
     def test_bad_host_port_and_shape(self):
         self.assertTrue(proxy_errors("bad host", 1081, []))
         for port in (0, 70000, True, "1081", 1081.0):
-            self.assertTrue(proxy_errors("h", port, []), port)
-        self.assertTrue(proxy_errors("h", 1, "localhost"))
+            self.assertTrue(proxy_errors("10.0.0.1", port, []), port)
+        self.assertTrue(proxy_errors("10.0.0.1", 1, "localhost"))
 
     def test_split(self):
         for host in ["www.youtube.com", "rr3---sn-4g5e6nzz.googlevideo.com", "devstreaming-cdn.apple.com"]:
@@ -37,8 +37,20 @@ class ProxyRules(unittest.TestCase):
         self.assertTrue(bypasses_proxy("127.0.0.5", ["*.ru"]))
         self.assertFalse(bypasses_proxy("127.0.0.5", ["localhost"]))  # duplicate default stops the rest
 
+    def test_youtube_cdn_patterns_are_caught(self):
+        from tvlib import REQUIRED_VIA_PROXY
+        self.assertTrue(any(bypasses_proxy(h, ["rr3*"]) for h in REQUIRED_VIA_PROXY))
+        self.assertTrue(any(bypasses_proxy(h, ["*.googlevideo.com"]) for h in REQUIRED_VIA_PROXY))
+
+    def test_collision_with_android_defaults(self):
+        self.assertTrue(proxy_errors("10.0.0.1", 1, ["localhost*"]))
+        self.assertEqual(proxy_errors("10.0.0.1", 1, ["localhost"]), [])
+
+    def test_proxy_host_must_be_an_address(self):
+        self.assertTrue(proxy_errors("proxy.lan", 1081, []))
+
     def test_shared_prefix_node(self):
-        self.assertTrue(proxy_errors("h", 1, ["foo", "foo*", "*.local"]))
+        self.assertTrue(proxy_errors("10.0.0.1", 1, ["foo", "foo*", "*.local"]))
 
     def test_suffix_needs_a_character_before(self):
         self.assertFalse(bypasses_proxy("youtube.com", ["*youtube.com"]))

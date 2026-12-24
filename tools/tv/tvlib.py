@@ -6,6 +6,7 @@ import re
 import shlex
 import socket
 import subprocess
+import struct
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -17,7 +18,12 @@ _PACKAGE = r"[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+"
 # java.net.ProxySelector on API 24 appends these to a non-empty http.nonProxyHosts
 DEFAULT_EXCLUSIONS = ("localhost", "127.*", "[::1]", "0.0.0.0", "[::0]")
 # YouTube must use the proxy whatever settings.local.json lists
-REQUIRED_VIA_PROXY = ("www.youtube.com", "youtubei.googleapis.com", "rr1---sn-abcdefgh.googlevideo.com", "i.ytimg.com")
+REQUIRED_VIA_PROXY = (
+    "youtube.com", "www.youtube.com", "m.youtube.com", "youtubei.googleapis.com", "i.ytimg.com", "yt3.ggpht.com",
+    "redirector.googlevideo.com", "storage.googleapis.com",
+) + tuple("r%s---sn-4g5e6nzz.googlevideo.com" % n for n in ("1", "3", "7", "r1", "r3", "r9", "r12"))
+# the receiver serves its own playlists on localhost
+REQUIRED_DIRECT = ("localhost", "127.0.0.1")
 
 
 def _rule(item):
@@ -44,6 +50,9 @@ def proxy_errors(host, port, exclusions):
     errors = []
     if not isinstance(host, str) or not re.fullmatch(_HOST, host):
         errors.append("proxy host %r is not a valid host name" % (host,))
+    elif not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", host):
+        # a name could resolve differently on the TV and here; the checks compare addresses
+        errors.append("proxy host %r: use the proxy's IPv4 address" % host)
     if type(port) is not int or not 0 < port < 65536:
         errors.append("proxy port %r must be a number from 1 to 65535" % (port,))
     if not isinstance(exclusions, list) or not all(isinstance(x, str) for x in exclusions):
@@ -56,6 +65,10 @@ def proxy_errors(host, port, exclusions):
             # RegexpPool only knows a leading or a trailing star
             errors.append("exclusion %r: Android 7 supports one * at the start or the end only" % item)
         key = _rule(item)
+        clash = [d for d in DEFAULT_EXCLUSIONS if _rule(d) == key and d != item.lower()]
+        if clash:
+            # Android rewrites that node when it appends its own rule, then stops
+            errors.append("exclusion %r collides with Android's own %r" % (item, clash[0]))
         if key in seen:
             # RegexpPool stops loading the list there
             errors.append("exclusion %r collides with %r: Android 7 ignores the rest of the list" % (item, seen[key]))
@@ -176,3 +189,35 @@ class Tv:
         out = self.shell("settings delete global %s && echo __ok" % shlex.quote(name), strict=True)
         if "__ok" not in out:
             raise AdbError("could not delete %s" % name)
+
+
+_TCP_STATES = {"01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV", "04": "FIN_WAIT1", "05": "FIN_WAIT2",
+               "06": "TIME_WAIT", "07": "CLOSE", "08": "CLOSE_WAIT", "09": "LAST_ACK", "0A": "LISTEN", "0B": "CLOSING"}
+
+
+def _proc_addr(text):
+    host, port = text.split(":")
+    if len(host) == 8:
+        ip = socket.inet_ntoa(struct.pack("<I", int(host, 16)))
+    else:
+        raw = bytes.fromhex(host)
+        ip = socket.inet_ntop(socket.AF_INET6, b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4)))
+        ip = ip.replace("::ffff:", "")
+    return "%s:%d" % (ip, int(port, 16))
+
+
+def tcp_table(tv):
+    """(local, remote, state) of the TV's tcp connections, read from /proc (toybox netstat on the
+    TV leaves some out); AdbError if the table could not be read."""
+    out = tv.shell("cat /proc/net/tcp /proc/net/tcp6")
+    if "local_address" not in out:
+        raise AdbError("no tcp table from the TV")
+    rows = []
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) > 3 and f[0].endswith(":") and ":" in f[1]:
+            try:
+                rows.append((_proc_addr(f[1]), _proc_addr(f[2]), _TCP_STATES.get(f[3], f[3])))
+            except (ValueError, OSError):
+                continue
+    return rows

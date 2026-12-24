@@ -10,7 +10,7 @@ After a reboot, smoke_test.py --play confirms that the TV really uses the proxy.
 import argparse
 import sys
 
-from tvlib import REQUIRED_VIA_PROXY, AdbError, Tv, bypasses_proxy, load_settings, proxy_errors
+from tvlib import REQUIRED_DIRECT, REQUIRED_VIA_PROXY, AdbError, Tv, bypasses_proxy, load_settings, proxy_errors
 
 KEYS = ("global_http_proxy_host", "global_http_proxy_port", "global_http_proxy_exclusion_list")
 # a pac url wins over the static proxy, and the legacy setting can replace it at boot
@@ -34,7 +34,7 @@ def validate(settings):
     for host in list(REQUIRED_VIA_PROXY) + settings.get("via_proxy", []):
         if bypasses_proxy(host, proxy["exclusions"]):
             problems.append("%s must go through the proxy but an exclusion matches it" % host)
-    for host in settings.get("direct", []):
+    for host in list(REQUIRED_DIRECT) + settings.get("direct", []):
         if not bypasses_proxy(host, proxy["exclusions"]):
             problems.append("%s must go direct but no exclusion matches it" % host)
     return problems
