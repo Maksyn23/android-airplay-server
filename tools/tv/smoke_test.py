@@ -114,16 +114,27 @@ def proxy_use(before, samples, target, uid):
     direct: new connections of the receiver straight to an internet address, which must not exist
     when the proxy works (24.12.2026: all of them went direct and timed out).
     Other apps' connections do not count either way.
+
+    The kernel lists closed (TIME_WAIT) sockets with uid 0, so a short fetch may only ever be seen
+    closed. Such a socket gets the owner it had while open; one never seen open counts as a direct
+    connection of the receiver, since an idle TV opens none (24.12.2026: 0 in 40 s), but never as
+    proof of proxy use.
     """
+    owner = {}
+    for rows in samples:
+        for row in rows:
+            if row.state != "TIME_WAIT":
+                owner.setdefault((row.local, row.remote), row.uid)
     proxied, direct = set(), set()
     for rows in samples:
         for row in rows:
-            if row.uid != uid or row.state == "LISTEN":
+            if row.state == "LISTEN":
                 continue
+            who = owner.get((row.local, row.remote)) if row.state == "TIME_WAIT" else row.uid
             if row.remote == target:
-                if row.state == "ESTABLISHED" or row.local not in before:
+                if who == uid and (row.state == "ESTABLISHED" or row.local not in before):
                     proxied.add(row.local)
-            elif row.local not in before and is_outside(row.remote):
+            elif who in (uid, None) and row.local not in before and is_outside(row.remote):
                 direct.add(row.remote)
     return proxied, direct
 

@@ -96,6 +96,27 @@ class ProxyEvidence(unittest.TestCase):
                 TcpRow("10.0.0.7:39000", "142.251.150.14:443", "CLOSE_WAIT", RECEIVER)]
         self.assertEqual(smoke_test.proxy_use(before, [rows], PROXY, RECEIVER), (set(), set()))
 
+    def test_short_direct_fetch_seen_only_closed(self):
+        # TIME_WAIT rows carry uid 0 whoever owned the socket
+        rows = [TcpRow("10.0.0.7:40000", PROXY, "ESTABLISHED", RECEIVER),
+                TcpRow("10.0.0.7:40002", "142.251.150.14:443", "TIME_WAIT", 0)]
+        proxied, direct = smoke_test.proxy_use({"10.0.0.7:40000"}, [rows], PROXY, RECEIVER)
+        self.assertEqual(direct, {"142.251.150.14:443"})
+
+    def test_closed_socket_keeps_the_owner_seen_while_open(self):
+        open_ = [TcpRow("10.0.0.7:40003", "142.251.150.14:443", "ESTABLISHED", 10063)]
+        closed = [TcpRow("10.0.0.7:40003", "142.251.150.14:443", "TIME_WAIT", 0)]
+        self.assertEqual(smoke_test.proxy_use(set(), [open_, closed], PROXY, RECEIVER), (set(), set()))
+
+    def test_unattributed_closed_proxy_socket_is_no_proof(self):
+        rows = [TcpRow("10.0.0.7:40004", PROXY, "TIME_WAIT", 0)]
+        self.assertEqual(smoke_test.proxy_use(set(), [rows], PROXY, RECEIVER), (set(), set()))
+
+    def test_receiver_proxy_socket_closed_later_counts(self):
+        open_ = [TcpRow("10.0.0.7:40005", PROXY, "ESTABLISHED", RECEIVER)]
+        closed = [TcpRow("10.0.0.7:40005", PROXY, "TIME_WAIT", 0)]
+        self.assertEqual(smoke_test.proxy_use(set(), [open_, closed], PROXY, RECEIVER), ({"10.0.0.7:40005"}, set()))
+
 
 class FrameEvidence(unittest.TestCase):
     def test_old_history_is_not_a_picture(self):
