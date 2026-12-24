@@ -6,3 +6,7 @@
 
 # Keep NativeBridge native methods
 -keep class io.github.jqssun.airplay.bridge.NativeBridge { *; }
+
+# Conscrypt (bundled TLS): JNI and reflection
+-keep class org.conscrypt.** { *; }
+-dontwarn org.conscrypt.**

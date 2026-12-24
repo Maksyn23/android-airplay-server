@@ -34,7 +34,7 @@ android {
         minSdk = 23
         targetSdk = 37
         versionCode = 36
-        versionName = "0.0.36-tv8"
+        versionName = "0.0.36-tv9"
 
         externalNativeBuild {
             cmake {
@@ -120,6 +120,7 @@ dependencies {
     implementation(libs.androidx.datastore.prefs)
     implementation(libs.androidx.media)
     implementation(libs.media3.exoplayer)
+    implementation(libs.conscrypt.android)
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.ui.compose.material3)
     implementation(libs.media3.transformer)
