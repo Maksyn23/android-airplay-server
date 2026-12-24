@@ -1,5 +1,7 @@
 """Helpers for the receiver's TV: adb access, the Mac's LAN route, and Android 7 proxy rules."""
 
+import collections
+import ipaddress
 import json
 import os
 import re
@@ -163,6 +165,14 @@ class Tv:
         out = subprocess.run(["adb", "connect", self.address], capture_output=True, text=True, timeout=20).stdout
         return "connected" in out
 
+    def reboot(self):
+        """Reboots the TV. adb may hang or fail while the TV drops off the network: that is expected."""
+        try:
+            subprocess.run(["adb", "-s", self.address, "reboot"], capture_output=True, timeout=15,
+                           stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            pass
+
     def shell(self, command, timeout=60, strict=False):
         """Output of a command on the TV; AdbError if adb fails, or with strict if anything went to stderr."""
         result = subprocess.run(["adb", "-s", self.address, "shell", command], capture_output=True, text=True,
@@ -206,18 +216,35 @@ def _proc_addr(text):
     return "%s:%d" % (ip, int(port, 16))
 
 
+TcpRow = collections.namedtuple("TcpRow", "local remote state uid")
+
+
+def host_of(address):
+    """The address part of "address:port", IPv6 included."""
+    return address.rsplit(":", 1)[0]
+
+
+def is_outside(address):
+    """Whether "address:port" is on the internet: not the LAN, loopback or a wildcard."""
+    try:
+        ip = ipaddress.ip_address(host_of(address))
+    except ValueError:
+        return False
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
 def tcp_table(tv):
-    """(local, remote, state) of the TV's tcp connections, read from /proc (toybox netstat on the
-    TV leaves some out); AdbError if the table could not be read."""
+    """TcpRow(local, remote, state, uid) for each of the TV's tcp connections, read from /proc
+    (toybox netstat on the TV leaves some out); AdbError if the table could not be read."""
     out = tv.shell("cat /proc/net/tcp /proc/net/tcp6")
     if "local_address" not in out:
         raise AdbError("no tcp table from the TV")
     rows = []
     for line in out.splitlines():
         f = line.split()
-        if len(f) > 3 and f[0].endswith(":") and ":" in f[1]:
+        if len(f) > 7 and f[0].endswith(":") and ":" in f[1]:
             try:
-                rows.append((_proc_addr(f[1]), _proc_addr(f[2]), _TCP_STATES.get(f[3], f[3])))
+                rows.append(TcpRow(_proc_addr(f[1]), _proc_addr(f[2]), _TCP_STATES.get(f[3], f[3]), int(f[7])))
             except (ValueError, OSError):
                 continue
     return rows

@@ -1,3 +1,5 @@
+import contextlib
+import io
 import unittest
 
 from tvlib import bypasses_proxy, proxy_errors
@@ -60,6 +62,88 @@ class ProxyRules(unittest.TestCase):
         self.assertFalse(bypasses_proxy("example.com", ["example.co"]))
         self.assertFalse(bypasses_proxy("aru", ["*.ru"]))
         self.assertTrue(bypasses_proxy("10.20.30.40", ["10.*"]))
+
+
+
+from tvlib import TcpRow
+import smoke_test
+
+PROXY = "10.0.0.2:1081"
+RECEIVER = 10170
+
+
+class ProxyEvidence(unittest.TestCase):
+    def test_new_proxy_connection(self):
+        rows = [TcpRow("10.0.0.7:40000", PROXY, "ESTABLISHED", RECEIVER)]
+        self.assertEqual(smoke_test.proxy_use(set(), [rows], PROXY, RECEIVER), ({"10.0.0.7:40000"}, set()))
+
+    def test_other_apps_do_not_count(self):
+        rows = [TcpRow("10.0.0.7:40000", PROXY, "ESTABLISHED", 10063)]
+        self.assertEqual(smoke_test.proxy_use(set(), [rows], PROXY, RECEIVER), (set(), set()))
+
+    def test_direct_connections_fail_even_with_a_pooled_proxy_connection(self):
+        before = {"10.0.0.7:40000"}
+        rows = [TcpRow("10.0.0.7:40000", PROXY, "ESTABLISHED", RECEIVER),
+                TcpRow("10.0.0.7:40001", "142.251.150.14:443", "SYN_SENT", RECEIVER)]
+        proxied, direct = smoke_test.proxy_use(before, [rows], PROXY, RECEIVER)
+        self.assertTrue(proxied)
+        self.assertEqual(direct, {"142.251.150.14:443"})
+
+    def test_lan_and_old_connections_are_not_direct(self):
+        before = {"10.0.0.7:39000"}
+        rows = [TcpRow("10.0.0.7:7000", "10.0.0.5:5555", "ESTABLISHED", RECEIVER),
+                TcpRow("127.0.0.1:44000", "127.0.0.1:80", "TIME_WAIT", RECEIVER),
+                TcpRow("10.0.0.7:39000", "142.251.150.14:443", "CLOSE_WAIT", RECEIVER)]
+        self.assertEqual(smoke_test.proxy_use(before, [rows], PROXY, RECEIVER), (set(), set()))
+
+
+class FrameEvidence(unittest.TestCase):
+    def test_old_history_is_not_a_picture(self):
+        old = {"SurfaceView - airplay": list(range(1_000, 2_000_000_000, 16_000_000))}
+        self.assertEqual(smoke_test.new_frames(old, old), 0)
+
+    def test_new_frames_count(self):
+        old = {"SurfaceView - airplay": [5, 6]}
+        now = {"SurfaceView - airplay": [5, 6] + list(range(10_000_000_000, 11_000_000_000, 16_000_000))}
+        self.assertEqual(smoke_test.new_frames(old, now), 63)
+
+    def test_new_layer(self):
+        self.assertEqual(smoke_test.new_frames({}, {"SurfaceView - airplay": [1, 2, 3]}), 3)
+
+
+class RunGoesOn(unittest.TestCase):
+    def test_a_failing_step_is_a_fail_not_the_end(self):
+        saved = {k: getattr(smoke_test, k) for k in ("ensure_clip", "receiver_uid", "playback_blocker",
+                                                     "https_checks", "youtube_app_checks")}
+        calls = []
+        try:
+            smoke_test.ensure_clip = lambda: None
+            smoke_test.receiver_uid = lambda tv, package: RECEIVER
+            smoke_test.playback_blocker = lambda tv, me: None
+            smoke_test.https_checks = lambda *a: (_ for _ in ()).throw(TimeoutError("timed out"))
+            smoke_test.youtube_app_checks = lambda *a: calls.append("youtube")
+            del smoke_test.results[:]
+            with contextlib.redirect_stdout(io.StringIO()):
+                smoke_test.playback_checks(None, {"receiver_package": "a.b"}, "10.0.0.5", "", False)
+        finally:
+            for k, v in saved.items():
+                setattr(smoke_test, k, v)
+        self.assertEqual(smoke_test.results, [False])
+        self.assertEqual(calls, ["youtube"])
+
+
+class Reboot(unittest.TestCase):
+    def test_adb_hanging_while_the_tv_goes_down_is_fine(self):
+        import subprocess
+        import tvlib
+        saved = tvlib.subprocess.run
+        try:
+            def hang(*a, **k):
+                raise subprocess.TimeoutExpired("adb", 15)
+            tvlib.subprocess.run = hang
+            tvlib.Tv("10.0.0.7:5555").reboot()
+        finally:
+            tvlib.subprocess.run = saved
 
 
 if __name__ == "__main__":

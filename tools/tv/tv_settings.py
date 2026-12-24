@@ -8,6 +8,7 @@ After a reboot, smoke_test.py --play confirms that the TV really uses the proxy.
 """
 
 import argparse
+import subprocess
 import sys
 
 from tvlib import REQUIRED_DIRECT, REQUIRED_VIA_PROXY, AdbError, Tv, bypasses_proxy, load_settings, proxy_errors
@@ -114,9 +115,14 @@ def main():
         return 1
     print("written" if diff else "nothing to change")
     if args.reboot:
-        print("rebooting the TV; afterwards run smoke_test.py --play")
         # an open Miracast screen survives the reboot and takes the TV off the home wifi
-        tv.shell("am force-stop screnmirroring.com; reboot", timeout=20)
+        try:
+            tv.shell("am force-stop screnmirroring.com", timeout=20)
+        except (AdbError, subprocess.TimeoutExpired) as error:
+            print("could not close Miracast (%s), so not rebooting; reboot the TV by hand" % error)
+            return 1
+        tv.reboot()
+        print("reboot sent; once the TV is up, run smoke_test.py --play")
     elif diff:
         print("the TV applies the proxy setting only after a reboot (--reboot)")
     return 0

@@ -68,8 +68,8 @@ others = 0
 if adb:
     from tvlib import Tv, tcp_table
     try:
-        others = len([r for l, r, s in tcp_table(Tv(adb[0])) if l.endswith(':7000') and s == 'ESTABLISHED'
-                      and r.split(':')[0] not in (ip, '127.0.0.1')])
+        others = len([row for row in tcp_table(Tv(adb[0])) if row.local.endswith(':7000') and row.state == 'ESTABLISHED'
+                      and row.remote.rsplit(':', 1)[0] not in (ip, '127.0.0.1')])
     except Exception:
         others = 1  # cannot tell: do not risk stopping someone else's video
 if not others: req('POST', '/stop')
