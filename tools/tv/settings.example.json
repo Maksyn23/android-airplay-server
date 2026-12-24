@@ -1,0 +1,11 @@
+{
+  "tv": "192.168.1.50:5555",
+  "receiver_package": "io.github.jqssun.airplay",
+  "proxy": {
+    "host": "192.168.1.10",
+    "port": 1081,
+    "exclusions": ["localhost", "127.0.0.1", "192.168.*", "*.local", "*.plex.direct", "plex.direct", "*.ru", "*.su"]
+  },
+  "via_proxy": ["www.youtube.com", "rr1---sn-abc.googlevideo.com"],
+  "direct": ["rutube.ru", "media4.krasview.ru", "1-2-3-4.abc.plex.direct"]
+}
